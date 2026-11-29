@@ -114,9 +114,9 @@ try {
 
     if ($toAdd.Count -eq 0) { Stop-Publish 'nothing to publish' }
 
-    # git пишет предупреждения о переводе строк в stderr, а при
-    # $ErrorActionPreference='Stop' PowerShell считает это ошибкой и рвёт публикацию.
-    # Поэтому добавляем с временно ослабленным режимом и проверяем код выхода сами.
+    # git writes line-ending warnings to stderr, and with
+    # $ErrorActionPreference='Stop' PowerShell treats that as an error and aborts
+    # the publish. Add with a temporarily relaxed mode and check the exit code.
     $eap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try { & git add -- $toAdd } finally { $ErrorActionPreference = $eap }
