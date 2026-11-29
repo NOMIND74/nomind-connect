@@ -114,7 +114,12 @@ try {
 
     if ($toAdd.Count -eq 0) { Stop-Publish 'nothing to publish' }
 
-    & git add -- $toAdd
+    # git пишет предупреждения о переводе строк в stderr, а при
+    # $ErrorActionPreference='Stop' PowerShell считает это ошибкой и рвёт публикацию.
+    # Поэтому добавляем с временно ослабленным режимом и проверяем код выхода сами.
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & git add -- $toAdd } finally { $ErrorActionPreference = $eap }
     if ($LASTEXITCODE -ne 0) { Stop-Publish 'git add failed' }
 
     # --- verify staged content against the allowlist ---
@@ -168,7 +173,9 @@ try {
 
     if (!$Message) { $Message = 'update ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') }
 
-    & git commit -q -m $Message
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & git commit -q -m $Message } finally { $ErrorActionPreference = $eap }
     if ($LASTEXITCODE -ne 0) { Stop-Publish 'git commit failed' }
     Write-Host ('publish: committed ' + $staged.Count + ' file(s): ' + $Message) -ForegroundColor Green
 
@@ -181,11 +188,15 @@ try {
         } finally {
             $ErrorActionPreference = 'Stop'
         }
-        if (!$hasUpstream) {
-            & git push -u origin HEAD
-        } else {
-            & git push
-        }
+        $eap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            if (!$hasUpstream) {
+                & git push -u origin HEAD
+            } else {
+                & git push
+            }
+        } finally { $ErrorActionPreference = $eap }
         if ($LASTEXITCODE -ne 0) { Stop-Publish 'git push failed' }
         Write-Host 'publish: pushed' -ForegroundColor Green
     }

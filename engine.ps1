@@ -6,25 +6,45 @@
     [string]$Sha = '',
     [string]$Ver = '',
     [int]$Part = 0,
-    [int]$Parts = 1
+    [int]$Parts = 1,
+    [string]$RootDir = '',
+    [string]$DataDir = '',
+    [int]$WatchPid = 0,
+    [int]$WatchPort = 0
 )
 
 $ErrorActionPreference = 'Stop'
 
-$script:Root = $PSScriptRoot
+# RootDir nuzhen, kogda skript zapushchen iz vremennoj papki (stop pered
+# ustanovkoj/udaleniem): dannye i bin dolzhny brat'sya iz papki programmy.
+$script:Root = if ($RootDir) { [IO.Path]::GetFullPath($RootDir) } else { $PSScriptRoot }
 
 # Dannye: ryadom s programmoi (portativnyy rezhim). Esli papka tolko dlya chteniya
 # (ustanovka v Program Files) - perenosim dannye v %APPDATA%\NOMIND Connect.
+# Vazhno: v Program Files dannye ne pishem dazhe pod administratorom - inache
+# podpiski i UUID okazhutsya v kataloge, chitaemom vsemi pol'zovatelyami.
 $script:Data = $script:Root
-$canWrite = $false
-try {
-    $probe = Join-Path $script:Root ('.wt-' + [Guid]::NewGuid().ToString('N'))
-    [IO.File]::WriteAllText($probe, 'ok')
-    Remove-Item $probe -Force -ErrorAction Stop
-    $canWrite = $true
-} catch { $canWrite = $false }
-if (!$canWrite) {
+$inProgramFiles = $false
+foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+    if (!$pf) { continue }
+    $pfx = $pf.TrimEnd('\') + '\'
+    if (($script:Root.TrimEnd('\') + '\').StartsWith($pfx, 'OrdinalIgnoreCase')) { $inProgramFiles = $true }
+}
+if ($DataDir) {
+    $script:Data = [IO.Path]::GetFullPath($DataDir)
+} elseif ($inProgramFiles) {
     $script:Data = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'NOMIND Connect'
+} else {
+    $canWrite = $false
+    try {
+        $probe = Join-Path $script:Root ('.wt-' + [Guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($probe, 'ok')
+        Remove-Item $probe -Force -ErrorAction Stop
+        $canWrite = $true
+    } catch { $canWrite = $false }
+    if (!$canWrite) {
+        $script:Data = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'NOMIND Connect'
+    }
 }
 if (!(Test-Path $script:Data)) { New-Item -ItemType Directory -Force -Path $script:Data | Out-Null }
 
@@ -63,7 +83,13 @@ function Write-Utf8([string]$p, [string]$text) {
 function Get-Servers {
     $raw = Read-Utf8 $script:CfgF
     if (!$raw) { return @() }
-    $arr = $raw | ConvertFrom-Json
+    try {
+        $arr = $raw | ConvertFrom-Json
+    } catch {
+        # Bityj fajl ne dolzhen ronit prilozhenie: otkladyvaem ego v .bad.
+        try { Move-Item -LiteralPath $script:CfgF -Destination ($script:CfgF + '.bad') -Force } catch { }
+        return @()
+    }
     return @($arr)
 }
 
@@ -76,7 +102,10 @@ function Save-Servers($list) {
 function Get-Settings {
     $raw = Read-Utf8 $script:SetF
     if (!$raw) { return $null }
-    return ($raw | ConvertFrom-Json)
+    try { return ($raw | ConvertFrom-Json) } catch {
+        try { Move-Item -LiteralPath $script:SetF -Destination ($script:SetF + '.bad') -Force } catch { }
+        return $null
+    }
 }
 
 function Save-Settings($s) {
@@ -274,6 +303,21 @@ function Test-HttpUrl([string]$url) {
     if (![Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$u)) { return $false }
     if ($u.Scheme -ne 'https') { return $false }
     if (!$u.Host) { return $false }
+    # Lokalnye adresa ne nuzhny dlya podpiski i mogut byt ispolzovany dlya
+    # zaprosov k sluzhbam na samoj mashine (s zagolovkom x-hwid).
+    if ($u.IsLoopback) { return $false }
+    if ($u.Host -match '(?i)^localhost$|\.(?:local|localhost|internal|lan)$') { return $false }
+    $ip = $null
+    if ([Net.IPAddress]::TryParse($u.Host, [ref]$ip)) {
+        if ([Net.IPAddress]::IsLoopback($ip)) { return $false }
+        $b = $ip.GetAddressBytes()
+        if ($b.Length -ne 4) { return $false }
+        if ($b[0] -eq 10 -or $b[0] -eq 127) { return $false }
+        if ($b[0] -eq 192 -and $b[1] -eq 168) { return $false }
+        if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) { return $false }
+        if ($b[0] -eq 169 -and $b[1] -eq 254) { return $false }
+        if ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127) { return $false }
+    }
     return $true
 }
 
@@ -283,6 +327,9 @@ function Get-SubscriptionResponse([string]$url, [string]$hwid) {
     # paneli s privyazkoy k ustroystvu (Remnawave i t.p.) ozhidayut HWID: bez nego oni
     # otdayut zaglushki. Berem ustoychivyy id etogo kompyutera, esli polzovatel ne ukazal svoj.
     if (!$hwid) { $hwid = Get-MachineHwid }
+    # V zagolovok idet tolko bezopasnyj nabor simvolov: inache CRLF ili kavychki
+    # v nasrojke mogut slomat zapros.
+    if ($hwid -notmatch '^[A-Za-z0-9_\-]{0,64}$') { $hwid = Get-MachineHwid }
     $req = [Net.HttpWebRequest]::Create($url)
     $req.Timeout = 20000
     $req.ReadWriteTimeout = 20000
@@ -927,7 +974,24 @@ function New-PingBatchConfig($nodes, [int]$basePort, [string]$file) {
     return $file
 }
 
-function Invoke-BatchPing($nodes, $settings, [int]$basePort = 12200, [int]$requestMs = 6000) {
+# Vremya otveta iz fajla curl: '204,0.374' -> 374 ms (ili -1)
+function Read-CurlMs([string]$file) {
+    $ms = -1
+    try {
+        $txt = ''
+        if (Test-Path $file) { $txt = [string](Get-Content $file -Raw -ErrorAction SilentlyContinue) }
+        $txt = $txt.Trim()
+        if ($txt -match '^(204|200),([0-9]+(?:[\.,][0-9]+)?)') {
+            $t = [double](($Matches[2]) -replace ',', '.')
+            if ($t -gt 0) { $ms = [int][Math]::Round($t * 1000) }
+        }
+    } catch { }
+    return $ms
+}
+
+# $onResult vyzyvaetsya srazu posle kazhdogo otveta: GUI pokazyvaet ping po mere
+# gotovnosti, a ne odnoj pachkoj v konce.
+function Invoke-BatchPing($nodes, $settings, [int]$basePort = 12200, [int]$requestMs = 6000, [scriptblock]$onResult = $null) {
     if (!$nodes -or @($nodes).Count -eq 0) { return @() }
     $cfg = Join-Path $script:Run 'pingbatch-config.json'
     New-PingBatchConfig $nodes $basePort $cfg | Out-Null
@@ -967,24 +1031,31 @@ function Invoke-BatchPing($nodes, $settings, [int]$basePort = 12200, [int]$reque
         }
 
         $deadline = (Get-Date).AddMilliseconds($requestMs + 1200)
-        foreach ($r in $reqs) {
-            $left = [int]($deadline - (Get-Date)).TotalMilliseconds
-            if ($left -lt 1) { $left = 1 }
-            try { if (!$r.Proc.HasExited) { $r.Proc.WaitForExit($left) | Out-Null } } catch { }
+        $emitted = @{}
+        while ($true) {
+            $waiting = $false
+            foreach ($r in $reqs) {
+                if ($emitted.ContainsKey($r.Key)) { continue }
+                $exited = $false
+                try { $exited = $r.Proc.HasExited } catch { $exited = $true }
+                if (!$exited) { $waiting = $true; continue }
+                $obj = [pscustomobject]@{ Key = $r.Key; Tcp = 0; Real = (Read-CurlMs $r.File) }
+                $result[$r.Key] = $obj
+                $emitted[$r.Key] = $true
+                if ($onResult) { & $onResult $obj }
+            }
+            if (!$waiting) { break }
+            if ((Get-Date) -gt $deadline) { break }
+            Start-Sleep -Milliseconds 40
         }
 
+        # kto ne uspel - schitaem ne otvetivshim
         foreach ($r in $reqs) {
-            $ms = -1
-            try {
-                $txt = ''
-                if (Test-Path $r.File) { $txt = [string](Get-Content $r.File -Raw -ErrorAction SilentlyContinue) }
-                $txt = $txt.Trim()
-                if ($txt -match '^(204|200),([0-9]+(?:[\.,][0-9]+)?)') {
-                    $t = [double](($Matches[2]) -replace ',', '.')
-                    if ($t -gt 0) { $ms = [int][Math]::Round($t * 1000) }
-                }
-            } catch { }
-            $result[$r.Key] = [pscustomobject]@{ Key = $r.Key; Tcp = 0; Real = $ms }
+            if ($emitted.ContainsKey($r.Key)) { continue }
+            $obj = [pscustomobject]@{ Key = $r.Key; Tcp = 0; Real = -1 }
+            $result[$r.Key] = $obj
+            $emitted[$r.Key] = $true
+            if ($onResult) { & $onResult $obj }
         }
     } finally {
         try { if ($p -and !$p.HasExited) { $p.Kill() } } catch { }
@@ -1065,6 +1136,29 @@ if ($Action) {
             Disable-SystemProxy | Out-Null
             'reset: xray stopped, system proxy off'
         }
+        'watchproxy' {
+            # Storozh proksi: zhdet, poka process GUI propadet (zhestkoe zavershenie,
+            # padenie ili krashenie), i ubiraet sistemnyj proksi s mertvogo tunnelya.
+            # Marker watchdog.pid zashchishchaet ot gonki s novym ekzemplyarom.
+            if ($WatchPid -le 0) { return }
+            $marker = Join-Path $script:Run 'watchdog.pid'
+            $me = [string]$PID
+            while ($true) {
+                Start-Sleep -Milliseconds 1200
+                $alive = $false
+                try { $alive = [bool](Get-Process -Id $WatchPid -ErrorAction Stop) } catch { $alive = $false }
+                if ($alive) { continue }
+                # Novyj ekzemplyar mog za eto vremya perezapisat marker - togda my stale.
+                Start-Sleep -Milliseconds 700
+                $cur = ''
+                try { if (Test-Path $marker) { $cur = ([IO.File]::ReadAllText($marker)).Trim() } } catch { }
+                if ($cur -ne $me) { return }
+                try { Stop-Engine | Out-Null } catch { }
+                try { Disable-SystemProxy | Out-Null } catch { }
+                Remove-Item $marker -Force -ErrorAction SilentlyContinue
+                return
+            }
+        }
         'status' {
             $st = Get-State
             'running : ' + $st.Running + ' (pid ' + $st.Pid + ')'
@@ -1140,10 +1234,16 @@ if ($Action) {
                     try { Write-Utf8 $OutFile ($data | ConvertTo-Json -Depth 4); return } catch { Start-Sleep -Milliseconds 80 }
                 }
             }
-            $res = Invoke-BatchPing $list $s
+            # nakopitel rezultatov: fajl pishetsya posle kazhdogo otveta,
+            # poetomu spisok napolnyaetsya na glazah
+            $acc = New-Object System.Collections.ArrayList
+            $res = Invoke-BatchPing $list $s 12200 6000 {
+                param($r)
+                [void]$acc.Add($r)
+                if ($OutFile) { & $write $acc }
+            }
             if ($null -eq $res) {
                 # batch config failed to start - fall back to the per-node path
-                $acc = New-Object System.Collections.ArrayList
                 foreach ($n in $list) {
                     $key = Get-ServerKey $n
                     $tcp = Test-ServerTcp $n 1200
@@ -1154,8 +1254,8 @@ if ($Action) {
                 }
                 $res = @($acc)
             }
-            if ($OutFile) { & $write $res }
-            else { foreach ($r in @($res)) { '{0,-40} real={1,5}' -f $r.Key, $r.Real } }
+            if ($OutFile) { & $write $acc }
+            else { foreach ($r in @($acc)) { '{0,-40} real={1,5}' -f $r.Key, $r.Real } }
         }
         'updatecheck' {
             . (Join-Path $script:Root 'updater.ps1')

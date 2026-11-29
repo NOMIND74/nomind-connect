@@ -38,8 +38,8 @@ VIAddVersionKey "LegalCopyright" "${COMPANY}"
 !define MUI_ICON   "..\nomind.ico"
 !define MUI_UNICON "..\nomind.ico"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXENAME}"
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить NOMIND Connect"
+; Автозапуск после установки убран: установщик работает от администратора,
+; и запущенное из него приложение писало бы данные в Program Files.
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Программа будет установлена в выбранную папку. Можно указать любой диск — папка создастся сама."
 
 !insertmacro MUI_PAGE_WELCOME
@@ -58,6 +58,14 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; Защита от установки в корень диска: иначе удаление сделает RMDir /r "D:\".
+Function .onVerifyInstDir
+  StrLen $0 "$INSTDIR"
+  ${If} $0 < 4
+    Abort
+  ${EndIf}
+FunctionEnd
+
 Function un.onInit
   ${If} ${RunningX64}
     SetRegView 64
@@ -69,9 +77,18 @@ Section "NOMIND Connect" SecMain
   SetOutPath "$INSTDIR"
 
   ; Если поверх уже установленной версии — сначала аккуратно закрываем её.
+  ; Стоп-скрипты распаковываем из payload установщика во временную папку
+  ; $PLUGINSDIR: каталог установки может быть доступен на запись обычным
+  ; пользователям, и запускать от администратора файлы из него нельзя.
   IfFileExists "$INSTDIR\NOMINDStop.ps1" 0 noOld
-    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\NOMINDStop.ps1"'
+    InitPluginsDir
+    CreateDirectory "$PLUGINSDIR\nomind-stop"
+    SetOutPath "$PLUGINSDIR\nomind-stop"
+    File "/oname=NOMINDStop.ps1" "stage\NOMINDStop.ps1"
+    File "/oname=engine.ps1" "stage\engine.ps1"
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\nomind-stop\NOMINDStop.ps1" -AppDir "$INSTDIR"'
     Pop $0
+    SetOutPath "$INSTDIR"
   noOld:
 
   ; Всё содержимое папки (staging готовится сборщиком, без runtime и без данных).
@@ -122,9 +139,16 @@ Section "Uninstall"
   SetShellVarContext current
 
   ; Снять прокси и погасить xray, иначе после удаления не будет интернета.
+  ; Тот же приём: payload установщика -> $PLUGINSDIR, а не файлы из $INSTDIR.
   IfFileExists "$INSTDIR\NOMINDStop.ps1" 0 noStop
-    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\NOMINDStop.ps1"'
+    InitPluginsDir
+    CreateDirectory "$PLUGINSDIR\nomind-stop"
+    SetOutPath "$PLUGINSDIR\nomind-stop"
+    File "/oname=NOMINDStop.ps1" "stage\NOMINDStop.ps1"
+    File "/oname=engine.ps1" "stage\engine.ps1"
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\nomind-stop\NOMINDStop.ps1" -AppDir "$INSTDIR"'
     Pop $0
+    SetOutPath "$INSTDIR"
   noStop:
 
   Delete "$DESKTOP\${APPNAME}.lnk"

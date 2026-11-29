@@ -48,6 +48,9 @@ function Test-ManifestFields($m) {
     if ([string]$m.version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$') { return $false }
     if ([string]$m.sha256 -notmatch '^[0-9a-fA-F]{64}$') { return $false }
     if ([string]$m.url -notmatch '^https://') { return $false }
+    # URL privyazan k nashemu repozitoriyu: podpisannyj manifest ne mozhet
+    # uvesti ustanovshchik na chuzhoj host.
+    if (!([string]$m.url).StartsWith((Get-UpdateUrlPrefix), 'OrdinalIgnoreCase')) { return $false }
     if ([string]$m.url -notmatch '^https://[A-Za-z0-9._~:/?#\[\]@!$&''()*+,;=%-]+$') { return $false }
     if (([string]$m.url).Length -gt 512) { return $false }
     if ([string]$m.published -notmatch '^\d{4}-\d{2}-\d{2}$') { return $false }
@@ -77,6 +80,10 @@ function Test-UpdateSignature($m) {
     } catch { return $false }
 }
 
+function Get-UpdateUrlPrefix {
+    return ('https://github.com/' + $script:UpdateRepo + '/releases/download/')
+}
+
 function New-UpdateResult($current) {
     return [pscustomobject]@{
         Ok        = $false
@@ -85,6 +92,8 @@ function New-UpdateResult($current) {
         Version   = ''
         Url       = ''
         Sha256    = ''
+        Published = ''
+        Signature = ''
         Notes     = ''
         Error     = ''
     }
@@ -99,6 +108,7 @@ function Get-UpdateResponse([string]$url, [int]$timeoutMs, [long]$maxBytes) {
     $req.Accept = 'application/json, application/octet-stream'
     $resp = $req.GetResponse()
     try {
+        if ($resp.ResponseUri -and $resp.ResponseUri.Scheme -ne 'https') { throw 'update channel redirected to a non-https url' }
         $len = [long]$resp.ContentLength
         if ($len -gt $maxBytes) { throw ('response is too large: ' + $len + ' bytes') }
         $ms = New-Object IO.MemoryStream
@@ -154,6 +164,8 @@ function Invoke-UpdateCheck {
     $res.Version = [string]$m.version
     $res.Sha256 = ([string]$m.sha256).ToLower()
     $res.Url = [string]$m.url
+    $res.Published = [string]$m.published
+    $res.Signature = [string]$m.signature
     $notes = ([string]$m.notes) -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', ''
     if ($notes.Length -gt 1500) { $notes = $notes.Substring(0, 1500) + '...' }
     $res.Notes = $notes
@@ -169,6 +181,7 @@ function Invoke-UpdateCheck {
 function Save-UpdateInstaller($u) {
     if (!$u -or !$u.Url -or !$u.Sha256) { throw 'no update to download' }
     if ([string]$u.Url -notmatch '^https://') { throw 'refusing non-https update url' }
+    if (!([string]$u.Url).StartsWith((Get-UpdateUrlPrefix), 'OrdinalIgnoreCase')) { throw 'refusing update url outside the release channel' }
     if ([string]$u.Sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'invalid installer hash' }
 
     $ver = ([string]$u.Version) -replace '[^0-9.]', ''
@@ -182,6 +195,7 @@ function Save-UpdateInstaller($u) {
     $req.UserAgent = 'NOMIND-Connect-Updater'
     $resp = $req.GetResponse()
     try {
+        if ($resp.ResponseUri -and $resp.ResponseUri.Scheme -ne 'https') { throw 'installer download redirected to a non-https url' }
         $len = [long]$resp.ContentLength
         if ($len -gt $script:UpdateMaxInstaller) { throw 'installer is too large' }
         $fs = [IO.File]::Create($dst)

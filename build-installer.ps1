@@ -30,22 +30,60 @@ Copy-Item (Join-Path $root 'version.txt')      $dist -Force
 Copy-Item (Join-Path $root 'nomind.png')       $dist -Force
 Copy-Item (Join-Path $root 'nomind.ico')       $dist -Force
 
-# 2. Staging без логов и рантайма
+# shrifty (Playfair Display / Manrope / JetBrains Mono) + licenzii OFL
+$fontsSrc = Join-Path $root 'fonts'
+if (Test-Path $fontsSrc) {
+    $fontsDst = Join-Path $dist 'fonts'
+    # synchronizaciya, a ne doves: udalennye shrifty ne dolzhny ostat'sya v dist
+    if (Test-Path $fontsDst) { Remove-Item $fontsDst -Recurse -Force }
+    New-Item -ItemType Directory -Path $fontsDst -Force | Out-Null
+    Copy-Item (Join-Path $fontsSrc '*') $fontsDst -Recurse -Force
+}
+
+# 2. Staging tol'ko po yavnomu allowlist. Katalog dist mozhet soderzhat' lichnye
+# dannye (servers.json/settings.json/domains.txt/runtime), i oni ne dolzhny
+# popast' v ustanovshchik nikogda - dazhe esli vyklyucheny/krivye prava.
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage | Out-Null
-Copy-Item (Join-Path $dist '*') $stage -Recurse -Force
-Get-ChildItem (Join-Path $stage 'runtime') -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+
+$payloadFiles = @(
+    'NOMINDConnect.ps1', 'engine.ps1', 'updater.ps1', 'NOMINDGuard.ps1', 'NOMINDStop.ps1',
+    'NOMINDConnect.vbs', 'NOMINDGuard.vbs', 'version.txt', 'nomind.png', 'nomind.ico',
+    'NOMIND Connect.exe'
+)
+foreach ($f in $payloadFiles) {
+    $src = Join-Path $dist $f
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $stage $f) -Force
+    }
+}
+foreach ($d in @('bin', 'fonts')) {
+    $src = Join-Path $dist $d
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $stage $d) -Recurse -Force
+    }
+}
 New-Item -ItemType Directory -Path (Join-Path $stage 'runtime') -Force | Out-Null
 Get-ChildItem (Join-Path $stage '*.bak') -Force -ErrorAction SilentlyContinue | Remove-Item -Force
 
-# 2a. Личные данные не входят в payload установщика вообще. Иначе обновление
-# поверх установленной версии затёрло бы серверы, настройки и список сайтов.
+# 2a. Lichnye dannye v payload nedopustimy. Esli chto-to ostanovilos - padaem,
+# inache podpiska i UUID uehali by v publichnyj Setup.exe.
 foreach ($dataFile in @('servers.json', 'settings.json', 'domains.txt')) {
-    Remove-Item (Join-Path $stage $dataFile) -Force -ErrorAction SilentlyContinue
+    $p = Join-Path $stage $dataFile
+    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction Stop }
+    if (Test-Path -LiteralPath $p) { throw ('personal file left in stage: ' + $dataFile) }
+}
+$rtLeft = @(Get-ChildItem -LiteralPath (Join-Path $stage 'runtime') -Force -ErrorAction SilentlyContinue)
+if ($rtLeft.Count -gt 0) { throw ('runtime is not empty in stage: ' + $rtLeft[0].Name) }
+
+# 2b. Kriticheskie fajly dolzhny byt' na meste: inache sobiraetsya pustoj produkt.
+foreach ($must in @('NOMINDConnect.ps1', 'engine.ps1', 'bin\xray.exe')) {
+    if (!(Test-Path -LiteralPath (Join-Path $stage $must))) { throw ('missing in payload: ' + $must) }
 }
 
-# 2b. Значения по умолчанию для чистой установки. Лежат отдельно от payload:
-# установщик кладёт их только если файла ещё нет.
+# 2c. Значения по умолчанию для чистой установки. Лежат отдельно от payload:
+# установщик кладёт их только если файла ещё нет. Берём чистый settings.json
+# из корня проекта, а не из dist (там могут быть личные настройки).
 $defaults = Join-Path $inst 'defaults'
 if (Test-Path $defaults) { Remove-Item $defaults -Recurse -Force }
 New-Item -ItemType Directory -Path $defaults | Out-Null
@@ -58,8 +96,9 @@ if (Test-Path -LiteralPath $sampleDom) {
     [IO.File]::WriteAllText((Join-Path $defaults 'domains.txt'), '', (New-Object Text.UTF8Encoding($false)))
 }
 
-# настройки по умолчанию: режим и порты берём из текущих, но без личных полей
-$srcSet = Join-Path $dist 'settings.json'
+# настройки по умолчанию: режим и порты берём из чистого шаблона, без личных полей
+$srcSet = Join-Path $root 'settings.json'
+if (!(Test-Path -LiteralPath $srcSet)) { $srcSet = Join-Path $dist 'settings.json' }
 $clean = [ordered]@{
     mode           = 'global'
     httpPort       = 10809

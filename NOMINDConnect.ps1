@@ -1,4 +1,4 @@
-﻿param([switch]$SelfTest, [switch]$TestDomains, [switch]$TestSubs, [switch]$TestServer, [switch]$TestDelete, [switch]$TestConnect, [switch]$TestPingStop)
+﻿param([switch]$SelfTest, [switch]$TestDomains, [switch]$TestSubs, [switch]$TestServer, [switch]$TestDelete, [switch]$TestConnect, [switch]$TestPingStop, [switch]$TestSettings)
 
 if ($env:NOMIND_TEST -eq 'server') { $TestServer = $true }
 elseif ($env:NOMIND_TEST -eq 'subs') { $TestSubs = $true }
@@ -144,7 +144,7 @@ function Pick-Font([string[]]$names, [float]$size, $style = [Drawing.FontStyle]:
 $script:FontDir = Join-Path $PSScriptRoot 'fonts'
 $script:PFC = New-Object Drawing.Text.PrivateFontCollection
 if (Test-Path $script:FontDir) {
-    foreach ($fn in @('Roboto-Light.ttf', 'Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'Roboto-Bold.ttf', 'Manrope.ttf')) {
+    foreach ($fn in @('Roboto-Light.ttf', 'Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'Roboto-Bold.ttf', 'PlayfairDisplay.ttf', 'Manrope.ttf', 'JetBrainsMono.ttf')) {
         $fp = Join-Path $script:FontDir $fn
         if (Test-Path $fp) { try { $script:PFC.AddFontFile($fp) } catch { } }
     }
@@ -161,13 +161,24 @@ function New-UI-Font([string]$family, [float]$size, $style = [Drawing.FontStyle]
     return (New-Object Drawing.Font('Segoe UI', $size, $style))
 }
 
-$FHead  = New-UI-Font 'Manrope SemiBold' 26
+# Tipografika: Playfair Display - zagolovok s zarochkami (premium),
+# Manrope - osnovnoy tekst, JetBrains Mono - tehnicheskie stroki i pingi.
+$FHead  = New-UI-Font 'Playfair Display SemiBold' 26
 $FTitle = New-UI-Font 'Manrope SemiBold' 13.5
-$FLabel = New-UI-Font 'Manrope Medium' 11
+$FLabel = New-UI-Font 'Manrope SemiBold' 11
 $FBody  = New-UI-Font 'Manrope Medium' 12.5
-$FMono  = Pick-Font @('Cascadia Mono', 'Consolas', 'Segoe UI') 11.5
-$FPing  = New-UI-Font 'Manrope SemiBold' 12
+$FMono  = New-UI-Font 'JetBrains Mono' 10.5
+$FPing  = New-UI-Font 'JetBrains Mono Medium' 11.5
 $FSmall = New-UI-Font 'Manrope Medium' 10
+
+# Odin Graphics dlya merok: GDI+ (DrawString) i TextRenderer schitayut po-raznomu,
+# a knopki risuyutsya cherez DrawString - shirinu berem tem zhe dvizhkom.
+$script:MeasureBmp = New-Object Drawing.Bitmap 2, 2
+$script:MeasureG = [Drawing.Graphics]::FromImage($script:MeasureBmp)
+function Measure-TextW([string]$text, $font) {
+    if (!$text) { return 0 }
+    return [single]$script:MeasureG.MeasureString($text, $font).Width
+}
 
 function Spaced([string]$s) {
     return (($s.ToUpper() -split '') -join ' ').Trim()
@@ -175,6 +186,7 @@ function Spaced([string]$s) {
 
 $script:Pings = @{}
 $script:Real = @{}
+$script:VisibleServers = $null
 $script:Timer = $null
 $script:Mode = 'global'
 
@@ -193,6 +205,25 @@ using System.Runtime.InteropServices;
 public class Dark {
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
     [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string sub, string id);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+    [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int idx, int val);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    public static void Pad(IntPtr h, int px) {
+        // EM_SETMARGINS: tekst v polah ne pripadaet k skruglennomu krayu
+        try { SendMessage(h, 0x00D3, (IntPtr)3, (IntPtr)((px & 0xFFFF) | ((px & 0xFFFF) << 16))); } catch {}
+    }
+    public static void Cue(IntPtr h, string text) {
+        // EM_SETCUEBANNER: podskazka vnutri pustogo polya
+        try {
+            IntPtr p = Marshal.StringToHGlobalUni(text);
+            SendMessage(h, 0x1501, (IntPtr)1, p);
+            Marshal.FreeHGlobal(p);
+        } catch {}
+    }
+    public static void Composited(IntPtr h) {
+        // WS_EX_COMPOSITED: native-kontrol risuet cherez kompozitniy sloj i ne migaet
+        try { SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x02000000); } catch {}
+    }
     public static void Scroll(IntPtr h) {
         try { SetWindowTheme(h, "DarkMode_Explorer", null); } catch {}
     }
@@ -200,6 +231,11 @@ public class Dark {
         int v = 1;
         try { DwmSetWindowAttribute(h, 20, ref v, 4); } catch {}
         try { DwmSetWindowAttribute(h, 19, ref v, 4); } catch {}
+    }
+    // Skruglennye ugly okna (Windows 11). Na staryh sborkah prosto nichego ne delaet.
+    public static void Round(IntPtr h) {
+        int v = 2;
+        try { DwmSetWindowAttribute(h, 33, ref v, 4); } catch {}
     }
 }
 '@
@@ -210,6 +246,146 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+
+// Panel-knopka s dvojnoj buferizaciej: animaciya po konturu ne migaet.
+public class PillPanel : Panel {
+    public PillPanel() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+        DoubleBuffered = true;
+    }
+}
+
+// Vidimaya oblast' spiska: obrezaet soderzhimoe i ne migaet pri sdvige.
+public class ClipPanel : Panel {
+    public ClipPanel() {
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+        DoubleBuffered = true;
+    }
+}
+
+// Plavnaya prokrutka: spisok edet s drobnym sdvigom v pikselah.
+// Animaciya zhivet v C#, poetomu 60 kadrov v sekundu bez uchastiya PowerShell.
+public class SmoothScroll {
+    static System.Collections.Generic.List<SmoothScroll> live = new System.Collections.Generic.List<SmoothScroll>();
+    public ListBox Lb;
+    public Panel Vp;
+    public Control Bar;
+    public int ItemH = 30;
+    public double Pos = 0;
+    public double Target = 0;
+    Timer anim;
+    Timer sync;
+    // Animaciya po vremeni, a ne po "dole ostavshegosya puti": inache pervyj
+    // zhe shag prygal pocht na ves' put i prokrutka vyglyadela rezkoj.
+    System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
+    double fromPos = 0;
+    double durMs = 220;
+
+    public SmoothScroll(ListBox lb, Panel vp, Control bar, int ih) {
+        Lb = lb; Vp = vp; Bar = bar; ItemH = Math.Max(1, ih);
+        anim = new Timer();
+        anim.Interval = 15;
+        anim.Tick += OnTick;
+        // rezervnyj sinhronizator: posle resize/populyacii podtyagivaem predel
+        sync = new Timer();
+        sync.Interval = 250;
+        sync.Tick += delegate { if (!anim.Enabled) { Clamp(); Apply(); } };
+        sync.Start();
+        live.Add(this);
+        bar.Disposed += delegate { live.Remove(this); anim.Stop(); sync.Stop(); };
+    }
+
+    public int Total { get { return Lb.Items.Count; } }
+    public int Visible { get { return Math.Max(1, Vp.ClientSize.Height / ItemH); } }
+    // predel prokrutki v strokah: schitaem po pikselam, chtoby nizhnyaya stroka
+    // mogla byt' pokazana do konca
+    public double MaxPos {
+        get {
+            double content = (double)Lb.Items.Count * ItemH;
+            double view = (double)Vp.ClientSize.Height;
+            return Math.Max(0.0, (content - view) / ItemH);
+        }
+    }
+    public bool Busy { get { return anim.Enabled; } }
+
+    public void Clamp() {
+        double m = MaxPos;
+        if (Pos < 0) Pos = 0;
+        if (Pos > m) Pos = m;
+        if (Target < 0) Target = 0;
+        if (Target > m) Target = m;
+    }
+
+    public void Nudge(double rows) {
+        Target += rows;
+        Clamp();
+        Start();
+    }
+
+    // Strelim k celi za 34 ms na stroku (minimum 130 ms, maksimum 450 ms).
+    void Start() {
+        fromPos = Pos;
+        double dist = Math.Abs(Target - fromPos);
+        if (dist < 0.02) {
+            Pos = Target;
+            Apply();
+            anim.Stop();
+            return;
+        }
+        durMs = dist * 34.0 + 90.0;
+        if (durMs < 130.0) durMs = 130.0;
+        if (durMs > 450.0) durMs = 450.0;
+        clock.Restart();
+        if (!anim.Enabled) anim.Start();
+    }
+
+    public void JumpTo(double p) { Pos = p; Target = p; Clamp(); anim.Stop(); Apply(); }
+
+    public void Refresh() { Clamp(); Apply(); }
+
+    // Spisok bolshe ne prokruchivaetsya nativno (TopIndex vsegda 0): my dvigaem
+    // ego celikom, poetomu nuzhno sami derzhat' vybrannuyu stroku v pole zreniya.
+    public void EnsureVisible(int idx) {
+        if (idx < 0 || Lb == null || Lb.IsDisposed) return;
+        double rows = (double)Vp.ClientSize.Height / ItemH;
+        if (idx < Pos) { Target = idx; Start(); }
+        else if (idx + 1 > Pos + rows) { Target = Math.Min(MaxPos, idx + 1 - rows); Start(); }
+    }
+
+    public void Apply() {
+        if (Lb == null || Lb.IsDisposed) return;
+        double m = MaxPos;
+        if (Pos < 0) Pos = 0;
+        if (Pos > m) Pos = m;
+        // nikakih LB_SETTOPINDEX: tolko sdvig okna na drobnuyu chast' stroki.
+        // Inache poluchaetsya dva dvizheniya podryad - otsyuda i bylo "miganie".
+        int ty = (int)Math.Round(Pos * ItemH);
+        if (Lb.Top != -ty) Lb.Top = -ty;
+        if (Bar != null) Bar.Invalidate();
+    }
+
+    void OnTick(object s, EventArgs e) {
+        double p = clock.Elapsed.TotalMilliseconds / durMs;
+        if (p >= 1.0) {
+            Pos = Target;
+            Apply();
+            anim.Stop();
+            return;
+        }
+        // myagkij razgon i tormozhenie (smoothstep): pervyj kadr ne prygaet
+        double k = p * p * (3.0 - 2.0 * p);
+        Pos = fromPos + (Target - fromPos) * k;
+        Apply();
+    }
+
+    public static bool Notify(IntPtr h, double rows) {
+        foreach (SmoothScroll s in live) {
+            if (s.Lb == null || s.Lb.IsDisposed) continue;
+            if (s.Lb.Handle == h) { s.Nudge(rows); return true; }
+        }
+        return false;
+    }
+}
 
 public class SlimListBox : ListBox {
     [DllImport("user32.dll")] static extern bool ShowScrollBar(IntPtr h, int bar, bool show);
@@ -241,6 +417,9 @@ public class NMWheel : IMessageFilter {    [DllImport("user32.dll")] static exte
 
     static Dictionary<IntPtr, int> rest = new Dictionary<IntPtr, int>();
     public static int LinesPerNotch = 3;
+    // Koljosiko ne dvigaet spisok samo: kopim notches, a animaciej zanimaetsya tajmer.
+    public static IntPtr WheelList = IntPtr.Zero;
+    public static int WheelNotches = 0;
 
     static Control Find(Control root, Point p, Control best) {
         foreach (Control c in root.Controls) {
@@ -280,6 +459,8 @@ public class NMWheel : IMessageFilter {    [DllImport("user32.dll")] static exte
 
         ListBox lb = target as ListBox;
         if (lb != null) {
+            // plavnaya prokrutka: sdvig v pikselah delaet SmoothScroll
+            if (SmoothScroll.Notify(lb.Handle, -notches * 2.0)) return true;
             int ih = Math.Max(1, lb.ItemHeight);
             int visible = Math.Max(1, lb.ClientSize.Height / ih);
             int maxTop = Math.Max(0, lb.Items.Count - visible);
@@ -411,14 +592,22 @@ public class ShadowButton : Button {
         Color bg = BackColor;
         if (down && FlatAppearance.MouseDownBackColor != Color.Empty) { bg = FlatAppearance.MouseDownBackColor; }
         else if (hover && FlatAppearance.MouseOverBackColor != Color.Empty) { bg = FlatAppearance.MouseOverBackColor; }
-        using (SolidBrush b = new SolidBrush(bg)) { g.FillRectangle(b, ClientRectangle); }
+        Color parentBg = (Parent != null) ? Parent.BackColor : bg;
+        if (parentBg.A < 255) { parentBg = Color.FromArgb(20, 18, 21); }
+        using (SolidBrush b = new SolidBrush(parentBg)) { g.FillRectangle(b, ClientRectangle); }
         int bs = Math.Max(1, FlatAppearance.BorderSize);
         Color bc = FlatAppearance.BorderColor;
         if (bc == Color.Empty) { bc = Color.FromArgb(58, 53, 64); }
-        using (Pen p = new Pen(bc, bs)) {
-            g.DrawRectangle(p, bs / 2, bs / 2, Width - bs, Height - bs);
+        // skruglyaem ugly: knopka vyglyadit myagche i ne vystupaet uglyami iz karty
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        int rad = Math.Min(12, (Height - bs) / 2);
+        if (rad < 2) { rad = 2; }
+        RectangleF rr = new RectangleF(bs / 2f, bs / 2f, Width - bs, Height - bs);
+        using (System.Drawing.Drawing2D.GraphicsPath path = RoundPath(rr, rad)) {
+            using (SolidBrush b2 = new SolidBrush(bg)) { g.FillPath(b2, path); }
+            using (Pen p = new Pen(bc, bs)) { g.DrawPath(p, path); }
         }
-        Rectangle r = new Rectangle(4, 2, Width - 8, Height - 4);
+        Rectangle r = new Rectangle(4, 0, Width - 8, Height);
         if (r.Width <= 0 || r.Height <= 0) { return; }
         TextFormatFlags f = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
         Color outline = Darken(bg, 0.55);
@@ -431,6 +620,19 @@ public class ShadowButton : Button {
         Color sh = Darken(bg, 0.35);
         TextRenderer.DrawText(g, Text, Font, new Rectangle(r.X + 1, r.Y + 2, r.Width, r.Height), sh, f);
         TextRenderer.DrawText(g, Text, Font, r, ForeColor, f);
+    }
+
+    private static System.Drawing.Drawing2D.GraphicsPath RoundPath(RectangleF r, int rad) {
+        System.Drawing.Drawing2D.GraphicsPath p = new System.Drawing.Drawing2D.GraphicsPath();
+        float d = rad * 2f;
+        if (d > r.Width) { d = r.Width; }
+        if (d > r.Height) { d = r.Height; }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
     }
 }
 
@@ -457,6 +659,66 @@ public class TaskbarId {
 
 # ---------------- painting helpers ----------------
 
+# Zalivka i ramka po skruglennomu konturu odnim vyzovom.
+function Fill-RoundBlock($g, [single]$x, [single]$y, [single]$w, [single]$h, [single]$rad, $fill, $line, [single]$lw = 1) {
+    if ($w -le 0 -or $h -le 0) { return }
+    $path = New-RoundPath $x $y $w $h $rad
+    if ($null -ne $fill) {
+        $br = New-Object Drawing.SolidBrush($fill)
+        $g.FillPath($br, $path)
+        $br.Dispose()
+    }
+    if ($null -ne $line) {
+        $pen = New-Object Drawing.Pen($line, $lw)
+        $g.DrawPath($pen, $path)
+        $pen.Dispose()
+    }
+    $path.Dispose()
+}
+
+# Skruglyaem region samogo kontrolya. Fon i dochernie elementy ostayutsya kak byli:
+# tak ugly stanovятся kruglymi, a podpisi ne poluchayut chernyh pryamougolnikov.
+function Set-RoundRegion($c, [single]$rad) {
+    if (!$c) { return }
+    try {
+        $c.Region = New-Object Drawing.Region((New-RoundPath 0 0 ([single]$c.Width) ([single]$c.Height) $rad))
+    } catch { }
+    try {
+        $c.Add_Resize(({
+            param($s, $e)
+            try {
+                $s.Region = New-Object Drawing.Region((New-RoundPath 0 0 ([single]$s.Width) ([single]$s.Height) $rad))
+            } catch { }
+        }).GetNewClosure())
+    } catch { }
+}
+
+# TextBox risuet svoj pryamougolnyj ramok. Ubiraem ramku, skruglyaem region polya
+# i risuem myagkuyu ramku na roditele - poluchaetsya pole bez ostryh uglov.
+function Add-RoundField($parent, $tb, [single]$rad = 9, [string]$cue = '') {
+    if (!$parent -or !$tb) { return }
+    $tb.BorderStyle = 'None'
+    # otstup vnutri polya: tekst ne pripadaet k skruglennomu krayu
+    $tb.Add_HandleCreated(({ param($s, $e) [Dark]::Pad($s.Handle, 8); if ($cue) { [Dark]::Cue($s.Handle, $cue) } }).GetNewClosure())
+    try {
+        $tb.Region = New-Object Drawing.Region((New-RoundPath 0 0 ([single]$tb.Width) ([single]$tb.Height) ($rad - 2)))
+        $tb.Add_Resize(({
+            param($s, $e)
+            try {
+                $s.Region = New-Object Drawing.Region((New-RoundPath 0 0 ([single]$s.Width) ([single]$s.Height) ($rad - 2)))
+            } catch { }
+        }).GetNewClosure())
+    } catch { }
+    $parent.Add_Paint(({
+        param($s, $e)
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            Fill-RoundBlock $g ([single]($tb.Left - 2)) ([single]($tb.Top - 2)) ([single]($tb.Width + 3)) ([single]($tb.Height + 3)) $rad $null $script:C.VioletDim 1
+        } catch { }
+    }).GetNewClosure())
+}
+
 function New-Card([int]$x, [int]$y, [int]$w, [int]$h, $parent) {
     $p = New-Object Windows.Forms.Panel
     $p.Location = New-Object Drawing.Point($x, $y)
@@ -464,40 +726,35 @@ function New-Card([int]$x, [int]$y, [int]$w, [int]$h, $parent) {
     $p.BackColor = $script:C.Card
     $p.Add_Paint({
         param($s, $e)
-        $pen = New-Object Drawing.Pen($script:C.Line, 2)
-        $e.Graphics.DrawRectangle($pen, 1, 1, ($s.Width - 3), ($s.Height - 3))
-        $pen.Dispose()
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $path = New-RoundPath 1 1 ([single]($s.Width - 2)) ([single]($s.Height - 2)) 14
+            $fr = New-Object Drawing.RectangleF 1 1 ([single]($s.Width - 2)) ([single]($s.Height - 2))
+            $fill = New-Object Drawing.SolidBrush($script:C.Card)
+            $g.FillPath($fill, $path)
+            $fill.Dispose()
+            # ramka s legkim pink-violet ottenkom - poyavlyaetsya cvet
+            $bp = New-Object Drawing.Drawing2D.LinearGradientBrush($fr, [Drawing.Color]::FromArgb(120, 216, 152, 176), $script:C.Line, [single]45)
+            $pen = New-Object Drawing.Pen($bp, 2)
+            $g.DrawPath($pen, $path)
+            $pen.Dispose(); $bp.Dispose()
+            # vnutrennyaya podsvetka: tonkaya svetlaya linija po konturu = myagkaya ten
+            $inner = New-RoundPath 3 3 ([single]($s.Width - 6)) ([single]($s.Height - 6)) 12
+            $hp = New-Object Drawing.Pen([Drawing.Color]::FromArgb(14, 255, 255, 255), 1)
+            $g.DrawPath($hp, $inner)
+            $hp.Dispose(); $inner.Dispose(); $path.Dispose()
+        } catch { }
     })
     $parent.Controls.Add($p)
+    Set-RoundRegion $p 14
     return $p
 }
 
 $script:Scrolls = @()
-$script:ScrollTimer = $null
-
-function Move-SlimTo($sb, [int]$y) {
-    $lb = $sb.Tag.lb
-    $ih = [Math]::Max(1, $lb.ItemHeight)
-    $visible = [Math]::Max(1, [int][Math]::Floor($lb.ClientSize.Height / $ih))
-    $total = $lb.Items.Count
-    if ($total -le $visible) { return }
-    $trackH = [single]($sb.Height - 8)
-    $thumbH = [single][Math]::Max(26, $trackH * $visible / $total)
-    $frac = ($y - 4 - $thumbH / 2) / [single]($trackH - $thumbH)
-    if ($frac -lt 0) { $frac = 0 }
-    if ($frac -gt 1) { $frac = 1 }
-    $newTop = [int][Math]::Round($frac * ($total - $visible))
-    if ($newTop -ne $lb.TopIndex) {
-        [WinStyle]::Freeze($lb.Handle)
-        $lb.TopIndex = $newTop
-        [WinStyle]::Thaw($lb.Handle)
-        $lb.Invalidate()
-    }
-    $sb.Invalidate()
-}
 
 function Draw-SlimScroll($sb, $e) {
-    $lb = $sb.Tag.lb
+    $scr = $sb.Tag.scr
     $g = $e.Graphics
     $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $w = [single]$sb.Width
@@ -508,17 +765,21 @@ function Draw-SlimScroll($sb, $e) {
     $g.FillPath($tb, $track)
     $tb.Dispose(); $track.Dispose()
 
-    $ih = [Math]::Max(1, $lb.ItemHeight)
-    $visible = [Math]::Max(1, [int][Math]::Floor($lb.ClientSize.Height / $ih))
-    $total = $lb.Items.Count
-    if ($total -le $visible) { return }
+    if (!$scr -or $scr.Total -le $scr.Visible) { return }
     $trackH = [single]($h - 8)
-    $thumbH = [single][Math]::Max(26, $trackH * $visible / $total)
-    $maxTop = $total - $visible
-    $top = [Math]::Min([Math]::Max($lb.TopIndex, 0), $maxTop)
-    $thumbY = [single](4 + ($trackH - $thumbH) * ($top / [single]$maxTop))
+    $thumbH = [single][Math]::Max(26, $trackH * $scr.Visible / $scr.Total)
+    $maxPos = [double]$scr.MaxPos
+    $fracPos = if ($maxPos -gt 0) { [double]$scr.Pos / $maxPos } else { 0 }
+    $thumbY = [single](4 + ($trackH - $thumbH) * $fracPos)
     $thw = [single]8
     $thx = [single](($w - $thw) / 2)
+    if ($sb.Tag.hover -or $sb.Tag.drag) {
+        # polzunok podsvetim pri navedenii: myagkoe svechenie vokrug
+        $gl = New-Object Drawing.Pen([Drawing.Color]::FromArgb(64, $script:C.Neon.R, $script:C.Neon.G, $script:C.Neon.B), 6)
+        $gp = New-RoundPath $thx ($thumbY - 1) $thw ($thumbH + 2) ($thw / 2)
+        $g.DrawPath($gl, $gp)
+        $gl.Dispose(); $gp.Dispose()
+    }
     $thumb = New-RoundPath $thx $thumbY $thw $thumbH ($thw / 2)
     $p1 = New-Object Drawing.PointF($thx, $thumbY)
     $p2 = New-Object Drawing.PointF(($thx + $thw), ($thumbY + $thumbH))
@@ -528,80 +789,143 @@ function Draw-SlimScroll($sb, $e) {
 }
 
 function Update-SlimScroll($sb) {
+    if (!$sb) { return }
+    $scr = $sb.Tag.scr
+    if (!$scr) { return }
+    $vp = $sb.Tag.vp
     $lb = $sb.Tag.lb
-    if (!$lb) { return }
-    if ($lb.Items.Count -eq 0) { $sb.Visible = $false; return }
-    $ih = [Math]::Max(1, $lb.ItemHeight)
-    $visible = [Math]::Max(1, [int][Math]::Floor($lb.ClientSize.Height / $ih))
-    $sb.Visible = ($lb.Items.Count -gt $visible)
-    $sb.Invalidate()
+    $ih = [int]$sb.Tag.ih
+    # Spisok odin vysokij: vysota = ves' kontent. Nikakih LB_SETTOPINDEX,
+    # my prosto dvigaem eto okno vnutri vidimovoy oblasti.
+    $need = [Math]::Max(($vp.Height + $ih), ($scr.Total * $ih))
+
+    if ($lb.Height -ne $need) { $lb.Height = $need }
+    # Spisok mog za eto vremya nakopit' svoj TopIndex (naprimer, kogda on byl
+    # koroche kontenta). Nam on ne nuzhen: sdvigom upravlyaet SmoothScroll.
+    if ($lb.TopIndex -ne 0) { $lb.TopIndex = 0 }
+    if ($scr.Total -eq 0) { $sb.Visible = $false; return }
+    $sb.Visible = ($scr.MaxPos -gt 0.001)
+    $scr.Refresh()
 }
 
-function Add-SlimScroll($lb, $hostCtl) {
+function Move-SlimTo($sb, [int]$y) {
+    $scr = $sb.Tag.scr
+    if (!$scr -or $scr.MaxPos -le 0.001) { return }
+    $trackH = [single]($sb.Height - 8)
+    $thumbH = [single][Math]::Max(26, $trackH * $scr.Visible / $scr.Total)
+    $frac = ($y - 4 - $thumbH / 2) / [single]($trackH - $thumbH)
+    if ($frac -lt 0) { $frac = 0 }
+    if ($frac -gt 1) { $frac = 1 }
+    $scr.JumpTo([double]($frac * $scr.MaxPos))
+}
+
+# Vidimaya oblast' spiska. Spisok vnutri vyshe na odnu stroku: kogda on sdvinut
+# vverh na chast' stroki, vnizu ne poyavlyaetsya pustaya polosa.
+function Set-SlimView($sb, [int]$w, [int]$h) {
+    if (!$sb) { return }
+    $vp = $sb.Tag.vp
+    $vp.Size = New-Object Drawing.Size($w, $h)
+    $sb.Left = $vp.Left + $w + 2
+    $sb.Top = $vp.Top + 2
+    $sb.Height = [Math]::Max(40, ($h - 4))
+    Update-SlimScroll $sb
+}
+
+function Add-SlimScroll($lb, $hostCtl, [int]$rad = 0) {
+    # ubiraem uzhe zakrytye spiski (dialog sozdaetsya zanovo pri kazhdom otkrytii)
+    $script:Scrolls = @($script:Scrolls | Where-Object { $_ -and !$_.IsDisposed })
+    $parent = $lb.Parent
+    if (!$parent) { return $null }
+    $ih = [Math]::Max(1, [int]$lb.ItemHeight)
+
+    $vp = New-Object ClipPanel
+    $vp.Location = $lb.Location
+    $vp.Size = $lb.Size
+    $vp.BackColor = $lb.BackColor
+    $vp.Anchor = $lb.Anchor
+
+    $lb.Anchor = ([Windows.Forms.AnchorStyles]::Top -bor [Windows.Forms.AnchorStyles]::Left)
+    $lb.Location = New-Object Drawing.Point(0, 0)
+    $lb.Region = $null
+
+    $parent.Controls.Add($vp)
+    # z-order: WinForms kladet novyj kontrol' V KONEC ocheredi, t.e. POD sosedej.
+    # V dialoge domenov ramka pDomFrame perekryvala spisok - on dazhe ne poluchal WM_PAINT.
+    $vp.BringToFront()
+    $vp.Controls.Add($lb)
+
     $sb = New-Object Windows.Forms.Panel
     $sb.Width = 14
-    $sb.Height = [Math]::Max(40, ($lb.Height - 4))
-    $sb.Left = $lb.Left + $lb.Width + 2
-    $sb.Top = $lb.Top + 2
+    $sb.Height = [Math]::Max(40, ($vp.Height - 4))
+    $sb.Left = $vp.Left + $vp.Width + 2
+    $sb.Top = $vp.Top + 2
     $sb.BackColor = $lb.BackColor
     try {
         $dbProp = [Windows.Forms.Control].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance, NonPublic')
         if ($dbProp) { $dbProp.SetValue($sb, $true, $null) }
     } catch { }
-    $sb.Tag = @{ lb = $lb; drag = $false; lastTop = -1 }
+    $sb.Tag = @{ lb = $lb; vp = $vp; scr = $null; ih = $ih; drag = $false; hover = $false }
     $sb.Cursor = 'Hand'
     $sb.Add_Paint({ param($s, $e) Draw-SlimScroll $s $e })
     $sb.Add_MouseDown({ param($s, $e) $s.Tag.drag = $true; Move-SlimTo $s $e.Y })
     $sb.Add_MouseMove({ param($s, $e) if ($s.Tag.drag) { Move-SlimTo $s $e.Y } })
-    $sb.Add_MouseUp({ param($s, $e) $s.Tag.drag = $false })
-    $sb.Add_MouseLeave({ param($s, $e) $s.Tag.drag = $false })
+    $sb.Add_MouseUp({ param($s, $e) $s.Tag.drag = $false; $s.Invalidate() })
+    $sb.Add_MouseLeave({ param($s, $e) $s.Tag.drag = $false; $s.Tag.hover = $false; $s.Invalidate() })
+    $sb.Add_MouseEnter({ param($s, $e) $s.Tag.hover = $true; $s.Invalidate() })
+    $sb.Tag.scr = New-Object SmoothScroll($lb, $vp, $sb, $ih)
+    # klaviatura: nativnoj prokrutki bolshe net, poetomu sami podkruchivaem
+    # spisok k vybrannoj stroke
+    $lb.Add_KeyUp(({
+        param($s, $e)
+        try { if ($s.SelectedIndex -ge 0) { $sb.Tag.scr.EnsureVisible($s.SelectedIndex) } } catch { }
+    }).GetNewClosure())
     $hostCtl.Controls.Add($sb)
     $sb.BringToFront()
 
-    $lb.Add_Resize({
+    $vp.Tag = @{ sb = $sb }
+    $vp.Add_Resize(({
         param($s, $e)
-        foreach ($b in @($script:Scrolls)) {
-            if ($b.Tag.lb -eq $s) {
+        try {
+            if ($rad -gt 0) { $s.Region = New-Object Drawing.Region((New-RoundPath 0 0 $s.Width $s.Height $rad)) }
+            $b = $s.Tag.sb
+            if ($b) {
                 $b.Left = $s.Left + $s.Width + 2
                 $b.Top = $s.Top + 2
                 $b.Height = [Math]::Max(40, ($s.Height - 4))
                 Update-SlimScroll $b
             }
-        }
-    })
+        } catch { }
+    }).GetNewClosure())
+    if ($rad -gt 0) {
+        try { $vp.Region = New-Object Drawing.Region((New-RoundPath 0 0 $vp.Width $vp.Height $rad)) } catch { }
+    }
+
+    # WS_EX_COMPOSITED zdes' vredil: on pererisovyval ves' spisok na kazhdyj sdvig
     $lb.Add_HandleCreated({ param($s, $e) [WinStyle]::HideVScroll($s.Handle) })
 
     $script:Scrolls += $sb
-    if (!$script:ScrollTimer) {
-        $script:ScrollTimer = New-Object Windows.Forms.Timer
-        $script:ScrollTimer.Interval = 80
-        $script:ScrollTimer.Add_Tick({
-            foreach ($b in @($script:Scrolls)) {
-                $lb = $b.Tag.lb
-                if ($lb -and $b.Visible) {
-                    $t = [int]$lb.TopIndex
-                    if ($b.Tag.lastTop -ne $t) { $b.Tag.lastTop = $t; $b.Invalidate() }
-                }
-            }
-        })
-        $script:ScrollTimer.Start()
-    }
+    Update-SlimScroll $sb
     return $sb
 }
 
 # Myagkaya ten i obvodka dlya teksta, kotoryy risuem cherez Graphics.DrawString.
 function Draw-TextFx($g, [string]$text, $font, $brush, $rect, $sf) {
     if (!$text) { return }
+    # risuem ot tochki, a ne v pryamougolnik: DrawString obrezaet vy-noski
+    # (hvost u "р", "у") po granice rect - iz-za etogo tekst vyglyadel podrezannym
+    # tipografika: togda shirina glifov sovpadaet s tem, chto risuem (bez polya po krayam)
+    $tsf = [Drawing.StringFormat]::GenericTypographic
+    $sz = $g.MeasureString($text, $font, [Drawing.PointF]::Empty, $tsf)
+    $x = [single]($rect.X + ($rect.Width - $sz.Width) / 2.0)
+    $y = [single]($rect.Y + ($rect.Height - $sz.Height) / 2.0)
     $out = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(85, 7, 6, 9))
     foreach ($o in @(@(-1, 0), @(1, 0), @(0, -1), @(0, 1))) {
-        $r = New-Object Drawing.RectangleF(($rect.X + $o[0]), ($rect.Y + $o[1]), $rect.Width, $rect.Height)
-        $g.DrawString($text, $font, $out, $r, $sf)
+        $g.DrawString($text, $font, $out, [single]($x + $o[0]), [single]($y + $o[1]), $tsf)
     }
     $sh = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(125, 5, 4, 7))
-    $r2 = New-Object Drawing.RectangleF(($rect.X + 1), ($rect.Y + 2), $rect.Width, $rect.Height)
-    $g.DrawString($text, $font, $sh, $r2, $sf)
+    $g.DrawString($text, $font, $sh, [single]($x + 1), [single]($y + 2), $tsf)
     $out.Dispose(); $sh.Dispose()
-    $g.DrawString($text, $font, $brush, $rect, $sf)
+    $g.DrawString($text, $font, $brush, $x, $y, $tsf)
 }
 
 # To zhe, no dlya teksta v tochke (levyy verhniy ugol).
@@ -667,7 +991,7 @@ function Show-NomindBox {
     $dlg.BackColor = $script:C.Bg
     $dlg.ForeColor = $script:C.Text
     $dlg.Font = $FBody
-    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle) })
+    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle); [Dark]::Round($dlg.Handle) })
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     # rozovaya poloska sverkhu - aktsent v stile prilozheniya
@@ -779,8 +1103,9 @@ $lblTitle = New-Object Windows.Forms.Panel
 $lblTitle.Location = New-Object Drawing.Point(24, 8)
 $lblTitle.BackColor = $script:C.Head
 $script:TitleText = 'NOMIND CONNECT'
-$tw = [Windows.Forms.TextRenderer]::MeasureText($script:TitleText, $FHead).Width
-$lblTitle.Size = New-Object Drawing.Size(($tw + 22), 48)
+# shirinu merim tem zhe GDI+, chto i risuem (DrawString), inache hvost "T" obrezaetsya
+$tw = [int][Math]::Ceiling((Measure-TextW $script:TitleText $FHead)) + 16
+$lblTitle.Size = New-Object Drawing.Size($tw, 50)
 $lblTitle.Add_Paint({
     param($s, $e)
     try {
@@ -1204,6 +1529,10 @@ $pBtns.BackColor = $script:C.Bg
 
 function New-RoundPath([single]$x, [single]$y, [single]$w, [single]$h, [single]$rad) {
     $path = New-Object Drawing.Drawing2D.GraphicsPath
+    if ($w -le 0 -or $h -le 0) { return $path }
+    $mx = [Math]::Min($w, $h) / 2
+    if ($rad -gt $mx) { $rad = $mx }
+    if ($rad -lt 0) { $rad = 0 }
     $d = $rad * 2
     $path.AddArc($x, $y, $d, $d, 180, 90)
     $path.AddArc(($x + $w - $d), $y, $d, $d, 270, 90)
@@ -1213,13 +1542,55 @@ function New-RoundPath([single]$x, [single]$y, [single]$w, [single]$h, [single]$
     return $path
 }
 
+# Tochki vdol kontura ramki: nuzhny dlya begushchego blika na knopke.
+# Odin raz na razmer: pri risovanii berem tochku po rasstoyaniyu ot nachala.
+function New-RoundSampler($path) {
+    $flat = $path.Clone()
+    $flat.Flatten()
+    $pts = $flat.PathPoints
+    $n = $pts.Count
+    $cum = New-Object 'double[]' $n
+    $total = 0.0
+    for ($i = 1; $i -lt $n; $i++) {
+        $dx = [double]$pts[$i].X - [double]$pts[$i - 1].X
+        $dy = [double]$pts[$i].Y - [double]$pts[$i - 1].Y
+        $total += [Math]::Sqrt($dx * $dx + $dy * $dy)
+        $cum[$i] = $total
+    }
+    $flat.Dispose()
+    return @{ Points = $pts; Cum = $cum; Len = $total }
+}
+
+function Get-SamplerPoint($smp, [double]$d) {
+    $len = [double]$smp.Len
+    if ($len -le 0) { return (New-Object Drawing.PointF(0, 0)) }
+    $d = $d % $len
+    if ($d -lt 0) { $d += $len }
+    $cum = $smp.Cum
+    $pts = $smp.Points
+    $lo = 0
+    $hi = $pts.Count - 1
+    while ($lo + 1 -lt $hi) {
+        $mid = [int](($lo + $hi) / 2)
+        if ($cum[$mid] -le $d) { $lo = $mid } else { $hi = $mid }
+    }
+    $seg = $cum[$hi] - $cum[$lo]
+    $t = if ($seg -gt 0) { ($d - $cum[$lo]) / $seg } else { 0.0 }
+    $x = [double]$pts[$lo].X + ([double]$pts[$hi].X - [double]$pts[$lo].X) * $t
+    $y = [double]$pts[$lo].Y + ([double]$pts[$hi].Y - [double]$pts[$lo].Y) * $t
+    return (New-Object Drawing.PointF([single]$x, [single]$y))
+}
+
 $script:ConnectOn = $false
 
 function New-NeonButton([string]$text, [int]$w, [int]$h) {
     $b = New-Object Windows.Forms.Panel
     $b.Text = $text
+    # dlinnaya stroka ne dolzhna vyhodit za ramku: schitaem shirinu po tekstu
+    $need = [int][Math]::Ceiling((Measure-TextW $text $FTitle)) + 42
+    if ($need -gt $w) { $w = $need }
     $b.Size = New-Object Drawing.Size($w, $h)
-    $b.Margin = New-Object Windows.Forms.Padding(0, 0, 8, 0)
+    $b.Margin = New-Object Windows.Forms.Padding(0, 0, 6, 0)
     $b.BackColor = $script:C.Bg
     $b.Cursor = 'Hand'
     $b.Tag = @{ hover = $false; down = $false }
@@ -1282,16 +1653,19 @@ function New-NeonButton([string]$text, [int]$w, [int]$h) {
             $g.DrawPath($rim, $inner)
             $rim.Dispose(); $inner.Dispose()
             $glow = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(80, 255, 206, 228))
+            $tsf = [Drawing.StringFormat]::GenericTypographic
+            $tsz = $g.MeasureString([string]$s.Text, $FTitle, [Drawing.PointF]::Empty, $tsf)
+            $tx = [single]($rect.X + ($rect.Width - $tsz.Width) / 2.0)
+            $ty = [single]($rect.Y + ($rect.Height - $tsz.Height) / 2.0)
             foreach ($dx in -1, 0, 1) {
                 foreach ($dy in -1, 0, 1) {
                     if ($dx -eq 0 -and $dy -eq 0) { continue }
-                    $r2 = New-Object Drawing.RectangleF(($bx + $dx), ($by + $dy), $bw, $bh)
-                    $g.DrawString([string]$s.Text, $FTitle, $glow, $r2, $sf)
+                    $g.DrawString([string]$s.Text, $FTitle, $glow, [single]($tx + $dx), [single]($ty + $dy), $tsf)
                 }
             }
             $glow.Dispose()
             $tb = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(255, 250, 252))
-            $g.DrawString([string]$s.Text, $FTitle, $tb, $rect, $sf)
+            $g.DrawString([string]$s.Text, $FTitle, $tb, $tx, $ty, $tsf)
             $tb.Dispose(); $sf.Dispose(); $path.Dispose()
         } catch { }
     })
@@ -1306,9 +1680,10 @@ function New-NeonButton([string]$text, [int]$w, [int]$h) {
 }
 
 function New-PillButton([string]$text, [int]$w, [int]$h, $border) {
-    $need = [Windows.Forms.TextRenderer]::MeasureText($text, $FTitle).Width + 46
+    $need = [int][Math]::Ceiling((Measure-TextW $text $FTitle)) + 40
     if ($w -lt $need) { $w = $need }
-    $b = New-Object Windows.Forms.Panel
+    # dvojnaya buferizaciya: animaciya pererisovyvaet knopku celikom, no bez miganiya
+    $b = New-Object PillPanel
     $b.Text = $text
     $b.Size = New-Object Drawing.Size($w, $h)
     $b.Margin = New-Object Windows.Forms.Padding(0, 2, 8, 0)
@@ -1320,6 +1695,8 @@ function New-PillButton([string]$text, [int]$w, [int]$h, $border) {
         param($s, $e)
         try {
             $g = $e.Graphics
+            # fon risuem sami: pri dvojnoj buferizacii WM_ERASEBKGND ne prihodit
+            $g.Clear($s.BackColor)
             $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
             $st = $s.Tag
             $bc = $s.Tag.border
@@ -1329,14 +1706,20 @@ function New-PillButton([string]$text, [int]$w, [int]$h, $border) {
             if ($st.down) { $by += 1 }
             $path = New-RoundPath $bx $by $bw $bh 9
 
+            # faza "dyhaniya" obshchaya dlya vsekh knopok; dvigaetsya tajmerom GlowTimer
+            $glow = 0.0
+            if ($st.busy) { $glow = 0.5 + 0.5 * [Math]::Sin([double]$script:GlowPhase) }
+
             if ($st.busy) {
-                $halo = New-RoundPath $bx $by $bw $bh 9
-                foreach ($h in @(@(46, 6), @(34, 3))) {
-                    $gp = New-Object Drawing.Pen([Drawing.Color]::FromArgb($h[0], $bc.R, $bc.G, $bc.B), $h[1])
-                    $g.DrawPath($gp, $halo)
-                    $gp.Dispose()
-                }
-                $halo.Dispose()
+                # myagkoe svechenie vokrug ramki: dve obvodki s umenshayushchejsya plotnostyu
+                $h1 = [int](22 + 32 * $glow)
+                $gp = New-Object Drawing.Pen([Drawing.Color]::FromArgb($h1, $bc.R, $bc.G, $bc.B), [single]5)
+                $g.DrawPath($gp, $path)
+                $gp.Dispose()
+                $h2 = [int](10 + 20 * $glow)
+                $gp = New-Object Drawing.Pen([Drawing.Color]::FromArgb($h2, $bc.R, $bc.G, $bc.B), [single]9)
+                $g.DrawPath($gp, $path)
+                $gp.Dispose()
             }
 
             $fillCol = $script:C.Card
@@ -1347,14 +1730,46 @@ function New-PillButton([string]$text, [int]$w, [int]$h, $border) {
 
             if ($st.busy) {
                 # "dyhanie" knopki, poka idet proverka pinga
-                $k = 0.5 + 0.5 * [Math]::Sin([double]$script:Pulse)
-                $a = [int](30 + 46 * $k)
+                $a = [int](26 + 42 * $glow)
                 $ov = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb($a, $bc.R, $bc.G, $bc.B))
                 $g.FillPath($ov, $path)
                 $ov.Dispose()
             }
 
-            $pen = New-Object Drawing.Pen($bc, 2)
+            if ($st.busy) {
+                # begushchij blik po konturu ramki
+                $tag = $s.Tag
+                if (!$tag.sampler -or $tag.smpW -ne $s.Width -or $tag.smpH -ne $s.Height -or $tag.smpBy -ne $by) {
+                    $tag.sampler = New-RoundSampler $path
+                    $tag.smpW = $s.Width
+                    $tag.smpH = $s.Height
+                    $tag.smpBy = $by
+                }
+                if (!$tag.smpPens) {
+                    $pens = @()
+                    foreach ($al in @(250, 214, 180, 148, 118, 90, 64, 42)) {
+                        $pp = New-Object Drawing.Pen([Drawing.Color]::FromArgb([int]$al, $script:C.Neon.R, $script:C.Neon.G, $script:C.Neon.B), [single]3)
+                        $pp.StartCap = [Drawing.Drawing2D.LineCap]::Round
+                        $pp.EndCap = [Drawing.Drawing2D.LineCap]::Round
+                        $pens += $pp
+                    }
+                    $tag.smpPens = $pens
+                }
+                $step = 5.0
+                $head = [double]$script:CometPos
+                for ($q = 0; $q -lt 8; $q++) {
+                    $p1 = Get-SamplerPoint $tag.sampler ($head - $q * $step)
+                    $p2 = Get-SamplerPoint $tag.sampler ($head - ($q + 1) * $step)
+                    $g.DrawLine($tag.smpPens[$q], $p1, $p2)
+                }
+                $hp = Get-SamplerPoint $tag.sampler $head
+                $hb = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(255, 255, 214, 228))
+                $g.FillEllipse($hb, [single]($hp.X - 2.2), [single]($hp.Y - 2.2), [single]4.4, [single]4.4)
+                $hb.Dispose()
+            }
+
+            $penCol = if ($st.busy) { [Drawing.Color]::FromArgb(110, $bc.R, $bc.G, $bc.B) } else { $bc }
+            $pen = New-Object Drawing.Pen($penCol, 2)
             $g.DrawPath($pen, $path)
             $pen.Dispose()
 
@@ -1365,7 +1780,15 @@ function New-PillButton([string]$text, [int]$w, [int]$h, $border) {
             $tb = New-Object Drawing.SolidBrush($(if ($st.hover -or $st.busy) { $bc } else { $script:C.Text }))
             Draw-TextFx $g ([string]$s.Text) $FTitle $tb $rect $sf
             $tb.Dispose(); $sf.Dispose(); $path.Dispose()
-        } catch { }
+        } catch {
+            # DEBUG
+            try {
+                if ([int]$script:PaintDbg -lt 6) {
+                    $script:PaintDbg = [int]$script:PaintDbg + 1
+                    [IO.File]::AppendAllText((Join-Path $script:Run 'gui.err.log'), ((Get-Date -Format 'HH:mm:ss.fff') + '  pillpaint: ' + $_.Exception.Message + ' | ' + $_.InvocationInfo.PositionMessage) + "`r`n")
+                }
+            } catch { }
+        }
     })
 
     $b.Add_MouseEnter({ param($s, $e) $s.Tag.hover = $true; $s.Invalidate() })
@@ -1383,7 +1806,7 @@ function New-Btn([string]$text, [int]$w, [bool]$primary = $false, $border = $nul
     $need = [Windows.Forms.TextRenderer]::MeasureText($text, $fnt).Width + 58
     if ($need -gt $w) { $w = $need }
     $b.Size = New-Object Drawing.Size($w, 36)
-    $b.Margin = New-Object Windows.Forms.Padding(0, 0, 8, 0)
+    $b.Margin = New-Object Windows.Forms.Padding(0, 0, 6, 0)
     Style-Button $b $primary $border
     $pBtns.Controls.Add($b)
     return $b
@@ -1453,13 +1876,24 @@ $txtLog.Dock = 'Fill'
 $txtLog.Font = $FMono
 $txtLog.BackColor = $script:C.Card
 $txtLog.ForeColor = $script:C.Muted
-$txtLog.BorderStyle = 'FixedSingle'
+$txtLog.BorderStyle = 'None'
 $txtLog.Add_HandleCreated({ param($s, $e) [Dark]::Scroll($s.Handle) })
 
 $pLogWrap = New-Object Windows.Forms.Panel
 $pLogWrap.Dock = 'Fill'
+$pLogWrap.BackColor = $script:C.Bg
+# otstup bolshe radiusa: skruglennyj kontur ne rezhet tekst
 $pLogWrap.Padding = New-Object Windows.Forms.Padding(24, 8, 24, 18)
+$pLogWrap.Add_Paint({
+    param($s, $e)
+    try {
+        $g = $e.Graphics
+        $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        Fill-RoundBlock $g 1 1 ([single]($s.Width - 2)) ([single]($s.Height - 2)) 14 $script:C.Card $script:C.Line 2
+    } catch { }
+})
 $pLogWrap.Controls.Add($txtLog)
+Set-RoundRegion $pLogWrap 14
 
 $pBottom.Controls.AddRange(@($pLogWrap, $pBtns))
 
@@ -1480,7 +1914,7 @@ $lblServers = New-Object ShadowLabel
 $lblServers.AutoSize = $true
 $lblServers.Location = New-Object Drawing.Point(18, 14)
 $lblServers.Font = $FLabel
-$lblServers.ForeColor = $script:C.Muted
+$lblServers.ForeColor = $script:C.Pink
 $lblServers.Text = Spaced 'серверы'
 $cardServers.Controls.Add($lblServers)
 
@@ -1501,7 +1935,7 @@ $lstServers.BorderStyle = 'None'
 $lstServers.BackColor = $script:C.Card
 $lstServers.ForeColor = $script:C.Text
 $lstServers.DrawMode = 'OwnerDrawFixed'
-$lstServers.ItemHeight = 34
+$lstServers.ItemHeight = 35
 $lstServers.SelectionMode = 'MultiExtended'
 $lstServers.IntegralHeight = $false
 $lstServers.ScrollAlwaysVisible = $true
@@ -1511,96 +1945,37 @@ $cardServers.Controls.Add($lstServers)
 $script:SrvScroll = Add-SlimScroll $lstServers $cardServers
 $script:Folded = @{}
 
-# ---- zmejka po konturu karty serverov: spokojnyj indikator fonovoj proverki ----
-$script:SnakeBusy = @{}
-$script:SnakeTimer = $null
+# ---- indikator zanyatosti knopok: blik po konturu (ping, podpiska) ----
+$script:GlowPhase = 0.0
+$script:CometPos = 0.0
 
-function Get-SnakePoint([double]$d, [double]$x, [double]$y, [double]$w, [double]$h) {
-    $per = 2 * ($w + $h)
-    if ($per -le 0) { return (New-Object Drawing.PointF([single]$x, [single]$y)) }
-    $d = $d % $per
-    if ($d -lt 0) { $d += $per }
-    if ($d -lt $w) { return (New-Object Drawing.PointF([single]($x + $d), [single]$y)) }
-    $d -= $w
-    if ($d -lt $h) { return (New-Object Drawing.PointF([single]($x + $w), [single]($y + $d))) }
-    $d -= $h
-    if ($d -lt $w) { return (New-Object Drawing.PointF([single]($x + $w - $d), [single]($y + $h))) }
-    $d -= $w
-    return (New-Object Drawing.PointF([single]$x, [single]($y + $h - $d)))
-}
-
-function Repaint-Snake {
+function Set-PillBusy($b, [bool]$on) {
+    if (!$b) { return }
     try {
-        $w = $cardServers.Width
-        $h = $cardServers.Height
-        # Tolko chetyre uzkie polosy po krayu: spisok vnutri ne pererisovyvaetsya.
-        $cardServers.Invalidate((New-Object Drawing.Rectangle(0, 0, $w, 6)))
-        $cardServers.Invalidate((New-Object Drawing.Rectangle(0, ($h - 6), $w, 6)))
-        $cardServers.Invalidate((New-Object Drawing.Rectangle(0, 0, 6, $h)))
-        $cardServers.Invalidate((New-Object Drawing.Rectangle(($w - 6), 0, 6, $h)))
+        $b.Tag.busy = $on
+        $b.Invalidate()
+    } catch { }
+    $any = $false
+    foreach ($x in @($btnTest, $btnTestOne, $btnAdd, $btnDel, $btnSub)) {
+        try { if ($x -and $x.Tag.busy) { $any = $true; break } } catch { }
+    }
+    try {
+        if (!$script:GlowTimer) { return }
+        if ($any) { $script:GlowTimer.Start() } else { $script:GlowTimer.Stop() }
     } catch { }
 }
 
-function Set-Snake([bool]$on, [string]$why = 'ping') {
-    if (!$script:SnakeBusy) { $script:SnakeBusy = @{} }
-    if ($on) { $script:SnakeBusy[$why] = $true } else { $script:SnakeBusy.Remove($why) }
-    $active = ($script:SnakeBusy.Count -gt 0)
-    if (!$cardServers.Tag -or !$cardServers.Tag.ContainsKey('phase')) { $cardServers.Tag = @{ phase = 0.0; pens = $null } }
-    $cardServers.Tag.phase = 0.0
-    Repaint-Snake
-    try {
-        if (!$script:SnakeTimer) { return }
-        if ($active) { $script:SnakeTimer.Start() } else { $script:SnakeTimer.Stop() }
-    } catch { }
-}
-
-$cardServers.Tag = @{ phase = 0.0; pens = $null }
-$cardServers.Add_Paint({
-    param($s, $e)
-    try {
-        if (!$script:SnakeBusy -or $script:SnakeBusy.Count -le 0) { return }
-        $g = $e.Graphics
-        $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        $x = 2.0
-        $y = 2.0
-        $w = [double]($s.Width - 4)
-        $h = [double]($s.Height - 4)
-        if ($w -lt 16 -or $h -lt 16) { return }
-        $tag = $s.Tag
-        if (!$tag.pens) {
-            $alphas = @(240, 200, 165, 132, 104, 80, 60, 42)
-            $pens = @()
-            foreach ($a in $alphas) {
-                $p = New-Object Drawing.Pen([Drawing.Color]::FromArgb([int]$a, $script:C.Neon.R, $script:C.Neon.G, $script:C.Neon.B), [single]3)
-                $p.StartCap = [Drawing.Drawing2D.LineCap]::Round
-                $p.EndCap = [Drawing.Drawing2D.LineCap]::Round
-                $pens += $p
-            }
-            $tag.pens = $pens
-        }
-        # Golova bezhit, hvost rastvoryaetsya: vosem korotkih otrezkov s umenshayushchejsya prozrachnostyu.
-        $step = 8.0
-        $head = [double]$tag.phase
-        for ($i = 0; $i -lt 8; $i++) {
-            $p1 = Get-SnakePoint ($head - $i * $step) $x $y $w $h
-            $p2 = Get-SnakePoint ($head - ($i + 1) * $step) $x $y $w $h
-            $g.DrawLine($tag.pens[$i], $p1, $p2)
-        }
-        $dot = Get-SnakePoint $head $x $y $w $h
-        $hb = New-Object Drawing.SolidBrush($script:C.Neon)
-        $g.FillEllipse($hb, [single]($dot.X - 2.5), [single]($dot.Y - 2.5), [single]5, [single]5)
-        $hb.Dispose()
-    } catch { }
-})
-
-$script:SnakeTimer = New-Object Windows.Forms.Timer
-$script:SnakeTimer.Interval = 40
-$script:SnakeTimer.Add_Tick({
+$script:GlowTimer = New-Object Windows.Forms.Timer
+# 30 kadrov v sekundu: blik dvigaetsya melkimi shagami i ne "dergaetsya"
+$script:GlowTimer.Interval = 33
+$script:GlowTimer.Add_Tick({
     trap { continue }
     try {
-        if (!$script:SnakeBusy -or $script:SnakeBusy.Count -le 0) { return }
-        $cardServers.Tag.phase = ([double]$cardServers.Tag.phase + 7.0) % 1000000.0
-        Repaint-Snake
+        $script:GlowPhase = ([double]$script:GlowPhase + 0.10) % 1000.0
+        $script:CometPos = ([double]$script:CometPos + 6.0) % 100000.0
+        foreach ($x in @($btnTest, $btnTestOne, $btnAdd, $btnDel, $btnSub)) {
+            try { if ($x -and $x.Tag.busy) { $x.Invalidate() } } catch { }
+        }
     } catch { }
 })
 
@@ -1703,17 +2078,74 @@ function Draw-Flag($g, [string]$code, [single]$x, [single]$y, [single]$w, [singl
     $pen.Dispose()
 }
 
+# Strokа spiska risuetsya odin raz v bitmap, a pri prokrutke tolko kopiruetsya.
+# Ran'she kazhdyj sdvig pererisovyval vse 12 strok cherez PowerShell - iz-etogo
+# i byli rYvki: uspevalo vsego ~14 kadrov v sekundu.
+$script:RowBmp = @{}
+
+function Get-ServerRowBitmap($s, $e) {
+    $idx = [int]$e.Index
+    $item = $s.Items[$idx]
+    $selected = (($e.State -band [Windows.Forms.DrawItemState]::Selected) -ne 0)
+    $wait = $false
+    if (-not $item.Header) {
+        try {
+            if ($script:PingActive) { $wait = $true }
+            elseif ($script:PingPending -and $script:PingPending.ContainsKey([string]$item.Key)) { $wait = $true }
+        } catch { }
+    }
+    $w = [int]$e.Bounds.Width
+    $h = [int]$e.Bounds.Height
+    # klyuch kэsha: vse, chto vliyaet na vid stroki
+    $key = [string]::Concat($idx, '|', [int]$selected, '|', $w, '|', $h, '|', [int]$wait, '|',
+        [string]$item.Name, '|', [string]$item.Ping, '|', [string]$item.GroupTitle, '|',
+        [string]$item.GroupUntil, '|', [int]$item.Real, '|', [int]$item.Collapsed)
+    $slot = $script:RowBmp[$idx]
+    if ($slot -and $slot.key -eq $key) { return $slot.bmp }
+    if ($slot) { try { $slot.bmp.Dispose() } catch { } }
+    $bmp = New-Object Drawing.Bitmap -ArgumentList ([Math]::Max(1, $w)), ([Math]::Max(1, $h))
+    $g2 = [Drawing.Graphics]::FromImage($bmp)
+    try {
+        $rect = New-Object Drawing.Rectangle -ArgumentList 0, 0, $w, $h
+        $e2 = New-Object Windows.Forms.DrawItemEventArgs -ArgumentList $g2, $s.Font, $rect, $idx, $e.State
+        Draw-ServerItemRaw $s $e2
+    } finally {
+        $g2.Dispose()
+    }
+    $script:RowBmp[$idx] = @{ key = $key; bmp = $bmp }
+    return $bmp
+}
+
 function Draw-ServerItem($s, $e) {
+    try {
+        if ($e.Index -lt 0) { return }
+        $bmp = Get-ServerRowBitmap $s $e
+        if ($bmp) { $e.Graphics.DrawImageUnscaled($bmp, $e.Bounds.X, $e.Bounds.Y) }
+    } catch {
+        try {
+            $m = (Get-Date -Format 'HH:mm:ss') + '  row blit: ' + $_.Exception.Message + '  |  ' + $_.ScriptStackTrace
+            [IO.File]::AppendAllText((Join-Path $script:Run 'gui.err.log'), $m + "`r`n")
+        } catch { }
+    }
+}
+
+function Draw-ServerItemRaw($s, $e) {
     try {
         if ($e.Index -lt 0) { return }
         $item = $s.Items[$e.Index]
         $g = $e.Graphics
         $g.SmoothingMode = 'AntiAlias'
         $selected = (($e.State -band [Windows.Forms.DrawItemState]::Selected) -ne 0)
-        $bg = if ($selected) { $script:C.Card2 } else { $script:C.Card }
+        $bg = if ($selected) { [Drawing.Color]::FromArgb(45, 35, 42) } else { $script:C.Card }
         $brush = New-Object Drawing.SolidBrush($bg)
         $g.FillRectangle($brush, $e.Bounds)
         $brush.Dispose()
+        # vybrannaya stroka: tonkaya pink-polosa sleva dobavlyaet akcent
+        if ($selected) {
+            $bar = New-Object Drawing.SolidBrush($script:C.Pink)
+            $g.FillRectangle($bar, $e.Bounds.X + 1, ($e.Bounds.Y + 5), 3, ($e.Bounds.Height - 10))
+            $bar.Dispose()
+        }
 
         if ($item.Header) {
             $sep = New-Object Drawing.Pen($script:C.Line, 1)
@@ -1764,6 +2196,15 @@ function Draw-ServerItem($s, $e) {
 
         $pingText = [string]$item.Ping
         $pb = $bMute
+        # poka uzel proveryaetsya - mnogotochie vmesto proshelnogo procherka
+        if ($pingText -eq '—') {
+            $wait = $false
+            try {
+                if ($script:PingActive) { $wait = $true }
+                elseif ($script:PingPending -and $script:PingPending.ContainsKey([string]$item.Key)) { $wait = $true }
+            } catch { }
+            if ($wait) { $pingText = '…' }
+        }
         if ($pingText -eq 'нет') { $pb = $bDead }
         elseif ($pingText -eq 'не грузит') { $pb = $bDead }
         elseif ($item.Real) {
@@ -1931,7 +2372,7 @@ $lblMode = New-Object ShadowLabel
 $lblMode.AutoSize = $true
 $lblMode.Location = New-Object Drawing.Point(18, 14)
 $lblMode.Font = $FLabel
-$lblMode.ForeColor = $script:C.Muted
+$lblMode.ForeColor = $script:C.Sea
 $lblMode.Text = Spaced 'режим'
 $cardMode.Controls.Add($lblMode)
 
@@ -1961,23 +2402,26 @@ function New-ModeCard([int]$y, [string]$title, [string]$desc, [int]$hh = 118) {
     $p.Controls.AddRange(@($t, $d))
     $p.Add_Paint({
         param($s, $e)
-        $on = ($s.Tag -eq 'on')
-        $col = if ($on) { $script:C.Gold } else { $script:C.Line }
-        $pen = New-Object Drawing.Pen($col, 2)
-        $e.Graphics.DrawRectangle($pen, 1, 1, ($s.Width - 3), ($s.Height - 3))
-        $pen.Dispose()
-        $dot = New-Object Drawing.SolidBrush($(if ($on) { $script:C.Gold } else { $script:C.Card2 }))
-        $e.Graphics.FillEllipse($dot, 10, 18, 10, 10)
-        $dot.Dispose()
-        if ($on) {
-            $ring = New-Object Drawing.Pen($script:C.Gold, 1)
-            $e.Graphics.DrawEllipse($ring, 10, 18, 10, 10)
-            $ring.Dispose()
-        }
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $on = ($s.Tag -eq 'on')
+            $col = if ($on) { $script:C.Gold } else { $script:C.Line }
+            Fill-RoundBlock $g 1 1 ([single]($s.Width - 2)) ([single]($s.Height - 2)) 12 $script:C.Card $col 2
+            $dot = New-Object Drawing.SolidBrush($(if ($on) { $script:C.Gold } else { $script:C.Card2 }))
+            $g.FillEllipse($dot, 10, 18, 10, 10)
+            $dot.Dispose()
+            if ($on) {
+                $ring = New-Object Drawing.Pen($script:C.Gold, 1)
+                $g.DrawEllipse($ring, 10, 18, 10, 10)
+                $ring.Dispose()
+            }
+        } catch { }
     })
     $p.Add_Click({ param($s, $e) Set-ModeFromCard $s })
     $t.Add_Click({ param($s, $e) Set-ModeFromCard $s.Parent })
     $d.Add_Click({ param($s, $e) Set-ModeFromCard $s.Parent })
+    Set-RoundRegion $p 12
     return $p
 }
 
@@ -1995,13 +2439,13 @@ $lblGames.Text = 'Игры (CS2 и другие) идут напрямую — �
 
 # ---------------- right column: domains ----------------
 
-$cardDom = New-Card 560 486 416 110 $form
+$cardDom = New-Card 560 486 416 124 $form
 $lblDom = New-Object ShadowLabel
 $lblDom.AutoSize = $false
 $lblDom.Location = New-Object Drawing.Point(18, 12)
 $lblDom.Size = New-Object Drawing.Size(360, 20)
 $lblDom.Font = $FLabel
-$lblDom.ForeColor = $script:C.Muted
+$lblDom.ForeColor = $script:C.Pink
 $lblDom.Text = Spaced 'сайты через vpn'
 $cardDom.Controls.Add($lblDom)
 
@@ -2013,12 +2457,13 @@ $txtAdd.BackColor = $script:C.Card2
 $txtAdd.ForeColor = $script:C.Text
 $txtAdd.BorderStyle = 'FixedSingle'
 $cardDom.Controls.Add($txtAdd)
+Add-RoundField $cardDom $txtAdd 9 'например, youtube.com'
 
 $btnQuickAdd = New-Object ShadowButton
 $btnQuickAdd.Text = '+'
-$btnQuickAdd.Location = New-Object Drawing.Point(238, 39)
-$btnQuickAdd.Size = New-Object Drawing.Size(40, 32)
-$btnQuickAdd.Font = New-UI-Font 'Manrope SemiBold' 13
+$btnQuickAdd.Location = New-Object Drawing.Point(236, 39)
+$btnQuickAdd.Size = New-Object Drawing.Size(38, 32)
+$btnQuickAdd.Font = New-UI-Font 'Manrope SemiBold' 14
 $btnQuickAdd.FlatStyle = 'Flat'
 $btnQuickAdd.FlatAppearance.BorderColor = $script:C.Line
 $btnQuickAdd.BackColor = $script:C.Card2
@@ -2028,8 +2473,8 @@ $cardDom.Controls.Add($btnQuickAdd)
 
 $btnAllDom = New-Object ShadowButton
 $btnAllDom.Text = 'Все сайты…'
-$btnAllDom.Location = New-Object Drawing.Point(276, 39)
-$btnAllDom.Size = New-Object Drawing.Size(120, 32)
+$btnAllDom.Location = New-Object Drawing.Point(280, 39)
+$btnAllDom.Size = New-Object Drawing.Size(118, 32)
 $btnAllDom.FlatStyle = 'Flat'
 $btnAllDom.FlatAppearance.BorderColor = $script:C.Line
 $btnAllDom.BackColor = $script:C.Card
@@ -2041,7 +2486,7 @@ $lblDomCount = New-Object ShadowLabel
 $lblDomCount.AutoSize = $true
 $lblDomCount.Location = New-Object Drawing.Point(18, 80)
 $lblDomCount.Font = $FBody
-$lblDomCount.ForeColor = $script:C.Muted
+$lblDomCount.ForeColor = $script:C.GoldDim
 $lblDomCount.Text = '0 доменов'
 $cardDom.Controls.Add($lblDomCount)
 
@@ -2089,6 +2534,9 @@ $script:PingWaitTo = $null
 $script:PingParts = 3
 $script:PingFast = $true
 $script:Pulse = 0.0
+# chto sejchas proveryaetsya: $script:PingActive - ves spisok, $script:PingPending - odin uzel
+$script:PingActive = $false
+$script:PingPending = @{}
 
 function Test-PingBusy {
     foreach ($p in @($script:PingProcs)) {
@@ -2098,14 +2546,13 @@ function Test-PingBusy {
     return $false
 }
 
-# knopka "proverit vse" pokazyvaet sostoyanie: spit / svetitsya poka idet proverka
+# knopka "proverit vse" pokazyvaet sostoyanie: spit / blestit poka idet proverka
 function Update-PingButton {
     try {
         if (!$btnTest) { return }
         $busy = Test-PingBusy
-        $btnTest.Tag.busy = $busy
         $btnTest.Text = $(if ($busy) { 'проверка…' } else { 'Проверить все' })
-        $btnTest.Invalidate()
+        Set-PillBusy $btnTest $busy
     } catch { }
 }
 
@@ -2147,12 +2594,20 @@ function Start-PingScan([string]$onlyKey = '') {
             $script:PingFiles = @($files)
         }
         try { $lblInfo.Text = 'проверяю серверы в фоне…' } catch { }
+        # stavim "mnogo tochek" tolko v te stroki, kotorye sejchas proveryayutsya
+        $script:PingPending = @{}
+        if ($onlyKey) { $script:PingPending[([string]$onlyKey).Replace('"', '')] = $true }
+        else { $script:PingActive = $true }
+        try { $lstServers.Invalidate() } catch { }
         Update-PingButton
-        Set-Snake $true 'ping'
+        Set-PillBusy $btnTest $true
     } catch {
         $script:PingProcs = @()
+        $script:PingActive = $false
+        $script:PingPending = @{}
+        try { $lstServers.Invalidate() } catch { }
         Update-PingButton
-        Set-Snake $false 'ping'
+        Set-PillBusy $btnTest $false
         Log ('не смог запустить проверку пинга: ' + $_.Exception.Message)
     }
 }
@@ -2174,7 +2629,10 @@ function Stop-PingScan {
     try { $lstServers.Invalidate() } catch { }
     $script:PingProcs = @()
     $script:PingWaitTo = $null
-    Set-Snake $false 'ping'
+    $script:PingActive = $false
+    $script:PingPending = @{}
+    try { $lstServers.Invalidate() } catch { }
+    Set-PillBusy $btnTest $false
     Update-PingButton
     try { $lblInfo.Text = 'проверка остановлена' } catch { }
     Log 'проверка пингов остановлена'
@@ -2203,6 +2661,41 @@ function Start-EngineChild([string[]]$ActionArgs, [string]$OutFile) {
     $pArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-ChildArg $eng)) + $ActionArgs
     if ($OutFile) { $pArgs += @('-OutFile', (Quote-ChildArg $OutFile)) }
     return (Start-Process -FilePath 'powershell.exe' -ArgumentList $pArgs -WindowStyle Hidden -PassThru)
+}
+
+# Storozh proksi. GUI mozhet byt' zhestko zavershen ili upast' - togda sistemnyj
+# proksi ostalsya by vklyuchennym na mertvyj port ("propal internet"). Otdelnyj
+# process zhdet smerti GUI i snimaet proksi/xray. Marker watchdog.pid ne daet
+# staromu storozhu pomechat' novomu ekzemplyaru.
+$script:WatchProc = $null
+
+function Start-ProxyWatchdog {
+    try {
+        if ($script:WatchProc -and !$script:WatchProc.HasExited) { return }
+        $port = 10809
+        try { $s = Get-Settings; if ($s -and $s.httpPort) { $port = [int]$s.httpPort } } catch { }
+        $eng = Join-Path $PSScriptRoot 'engine.ps1'
+        $pArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-ChildArg $eng),
+            '-Action', 'watchproxy', '-WatchPid', ([string]$PID), '-WatchPort', ([string]$port))
+        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $pArgs -WindowStyle Hidden -PassThru
+        [IO.File]::WriteAllText((Join-Path $script:Run 'watchdog.pid'), ([string]$p.Id), (New-Object Text.UTF8Encoding($false)))
+        $script:WatchProc = $p
+    } catch { }
+}
+
+function Stop-ProxyWatchdog {
+    try {
+        $marker = Join-Path $script:Run 'watchdog.pid'
+        if ($script:WatchProc -and !$script:WatchProc.HasExited) {
+            Stop-Process -Id $script:WatchProc.Id -Force -ErrorAction SilentlyContinue
+        } elseif (Test-Path $marker) {
+            $old = 0
+            try { $old = [int](([IO.File]::ReadAllText($marker)).Trim()) } catch { }
+            if ($old -gt 0) { Stop-Process -Id $old -Force -ErrorAction SilentlyContinue }
+        }
+        Remove-Item $marker -Force -ErrorAction SilentlyContinue
+    } catch { }
+    $script:WatchProc = $null
 }
 
 function Write-UpdLog([string]$m) {
@@ -2428,11 +2921,15 @@ function Get-SubUntil($info) {
 function Refresh-Servers([string]$selectKey = '') {
     # zapominaem vybrannye servery, chtoby ne sbrosit mnozhestvennyy vybor pri obnovlenii pinga
     $prevKeys = @()
+    $prevAutoSub = ''
     try {
         foreach ($i in @($lstServers.SelectedIndices)) {
             if ($i -ge 0 -and $i -lt $lstServers.Items.Count) {
                 $pit = $lstServers.Items[$i]
-                if ($pit -and !$pit.Header -and $pit.Key) { $prevKeys += [string]$pit.Key }
+                if (!$pit -or $pit.Header) { continue }
+                if ($pit.Key) { $prevKeys += [string]$pit.Key }
+                # vybran "Avto" - zapominaem podpisku: stroka mozhet smenit klyuch
+                if ($pit.IsAuto -and !$prevAutoSub) { $prevAutoSub = [string]$pit.Sub }
             }
         }
     } catch { }
@@ -2447,19 +2944,36 @@ function Refresh-Servers([string]$selectKey = '') {
             if ($u -and !$subOrder.ContainsKey($u)) { $subOrder[$u] = $subCount; $subCount++ }
         }
     }
+    # "Авто" — odna stroka na podpisku: pokazyvaem rabochij variant (zhivoj,
+    # minimalnyj ping), a ostalnye ostaetsya v dannyh kak zapasnye.
+    $allNodes = @(Get-Servers)
+    $autoBest = @{}
+    foreach ($n in $allNodes) {
+        $an = Strip-NodeFlags (Clear-NodeName $n.name)
+        if (!($an -match '^\s*(авто|auto)\s*$')) { continue }
+        $asub = ''
+        try { $asub = [string]$n.sub } catch { }
+        $ak = Get-ServerKey $n
+        $av = Get-SortValue $ak
+        if (!$autoBest.ContainsKey($asub) -or $av -lt [double]$autoBest[$asub].Sort) {
+            $autoBest[$asub] = @{ Key = $ak; Sort = $av }
+        }
+    }
     $items = @()
     $anyGroup = $false
-    foreach ($n in Get-Servers) {
+    foreach ($n in $allNodes) {
         $key = Get-ServerKey $n
-        $ping = Get-PingText $key
         $code = Get-FlagCode $n.name
         $name = Strip-NodeFlags (Clear-NodeName $n.name)
         if (!$name) { $name = [string]$n.host }
-        # "Авто" — vsegda pervyy v spiske, nezavisimo ot pinga
-        $pin = 1
-        if ($name -match '^\s*(авто|auto)\b') { $pin = 0 }
         $subUrl = ''
         try { $subUrl = [string]$n.sub } catch { }
+        $isAuto = ($name -match '^\s*(авто|auto)\s*$')
+        if ($isAuto -and $autoBest.ContainsKey($subUrl) -and $autoBest[$subUrl].Key -ne $key) { continue }
+        $ping = Get-PingText $key
+        # "Авто" — vsegda pervyy v spiske, nezavisimo ot pinga
+        $pin = 1
+        if ($isAuto) { $pin = 0 }
         $rank = 1000
         $gTitle = 'добавлены вручную'
         $gUntil = ''
@@ -2479,6 +2993,7 @@ function Refresh-Servers([string]$selectKey = '') {
         $item = [pscustomobject]@{
             Header = $false; Key = $key; Node = $n; Code = $code; Name = $name; Ping = $ping
             Real = $script:Real.ContainsKey($key); Sort = (Get-SortValue $key); Idx = $items.Count; Pin = $pin
+            Sub = $subUrl; IsAuto = $isAuto
             GroupRank = $rank; GroupTitle = $gTitle; GroupUntil = $gUntil; GroupColor = $gColor
         }
         $items += $item
@@ -2522,6 +3037,13 @@ function Refresh-Servers([string]$selectKey = '') {
             $it = $lstServers.Items[$i]
             if ($it -and !$it.Header -and ($prevKeys -contains [string]$it.Key)) { $lstServers.SetSelected($i, $true) }
         }
+        if ($lstServers.SelectedIndices.Count -eq 0 -and $prevAutoSub -ne '') {
+            # stroka "Avto" mogla smenit klyuch - vybiram ee zanovo po podpiske
+            for ($i = 0; $i -lt $lstServers.Items.Count; $i++) {
+                $it = $lstServers.Items[$i]
+                if ($it -and !$it.Header -and $it.IsAuto -and [string]$it.Sub -eq $prevAutoSub) { $lstServers.SetSelected($i, $true); break }
+            }
+        }
         if ($lstServers.SelectedIndices.Count -eq 0 -and $firstServerIndex -ge 0) { $lstServers.SelectedIndex = $firstServerIndex }
     } elseif ($lstServers.SelectedIndex -lt 0 -and $firstServerIndex -ge 0) {
         $lstServers.SelectedIndex = $firstServerIndex
@@ -2533,7 +3055,15 @@ function Refresh-Servers([string]$selectKey = '') {
     if ($mod10 -eq 1 -and $mod100 -ne 11) { $word = 'сервер' }
     elseif ($mod10 -ge 2 -and $mod10 -le 4 -and ($mod100 -lt 12 -or $mod100 -gt 14)) { $word = 'сервера' }
     $lblSrvCount.Text = ('{0} {1}' -f $n, $word)
+    # V logah schitaem imenno vidimye stroki: sverhnutye gruppy i zapasnye
+    # varianty "Avto" ne dolzhny rashodit'sya s chislom v shaplke spiska.
+    $script:VisibleServers = $serverCount
     if ($script:SrvScroll) { Update-SlimScroll $script:SrvScroll }
+}
+
+function Get-VisibleServers {
+    if ($null -ne $script:VisibleServers) { return [int]$script:VisibleServers }
+    return @(Get-Servers).Count
 }
 
 function Get-PingText([string]$key) {
@@ -2655,6 +3185,7 @@ function Do-Connect {
         $p = Start-Engine $node $s $dom
         Log ('xray запущен, pid ' + $p.Id)
         Enable-SystemProxy ([int]$s.httpPort) | Out-Null
+        Start-ProxyWatchdog
         Log ('системный прокси включён: 127.0.0.1:' + $s.httpPort)
         $tr = Get-Trace ([int]$s.httpPort) 'https://chatgpt.com/cdn-cgi/trace'
         if ($tr.Ip) {
@@ -2676,6 +3207,7 @@ function Do-Disconnect {
     Log 'отключаю…'
     Stop-Engine | Out-Null
     Disable-SystemProxy | Out-Null
+    Stop-ProxyWatchdog
     Log 'xray остановлен, системный прокси выключен'
     Update-State
 }
@@ -2711,6 +3243,7 @@ function Restart-Tunnel([string]$why = 'конфиг изменён') {
         $p = Start-Engine $node $s $dom
         Log ('xray запущен заново, pid ' + $p.Id)
         Enable-SystemProxy ([int]$s.httpPort) | Out-Null
+        Start-ProxyWatchdog
         $script:ExitFor = ''
         $tr = Get-Trace ([int]$s.httpPort) 'https://chatgpt.com/cdn-cgi/trace'
         if ($tr.Ip) {
@@ -2847,6 +3380,7 @@ function New-ToggleRow([int]$y, [string]$title, [string]$desc, [bool]$on, [scrip
         try {
             $g = $e.Graphics
             $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            Fill-RoundBlock $g 1 1 ([single]($s.Width - 2)) ([single]($s.Height - 2)) 12 $script:C.Card $script:C.Line 1
             $onNow = [bool]$s.Tag.On
             $x = $s.Width - 62
             $yy = 21
@@ -2891,6 +3425,7 @@ function New-ToggleRow([int]$y, [string]$title, [string]$desc, [bool]$on, [scrip
         try { & $tag.Change ([bool]$tag.On) } catch { Write-UiError 'toggle' $_.Exception }
     })
 
+    Set-RoundRegion $p 12
     return $p
 }
 
@@ -2922,7 +3457,7 @@ function Show-SettingsDialog {
     $dlg.ForeColor = $script:C.Text
     $dlg.Font = $FBody
     $dlg.ShowInTaskbar = $false
-    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle) })
+    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle); [Dark]::Round($dlg.Handle) })
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $appOn   = [bool](Get-RunValue $script:RunApp)
@@ -3023,7 +3558,7 @@ function Show-DomainEditor {
     $dlg.ForeColor = $script:C.Text
     $dlg.Font = $FBody
     $dlg.ShowInTaskbar = $false
-    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle) })
+    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle); [Dark]::Round($dlg.Handle) })
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $drawRow = {
@@ -3073,6 +3608,7 @@ function Show-DomainEditor {
     $txtNew.ForeColor = $script:C.Text
     $txtNew.BorderStyle = 'FixedSingle'
     $dlg.Controls.Add($txtNew)
+Add-RoundField $dlg $txtNew
 
     # knopki: shirina schitaetsya po tekstu (inache na krupnom shrifte/DPI slova obrezayutsya)
     $btnAddDom = New-Object ShadowButton
@@ -3119,6 +3655,7 @@ function Show-DomainEditor {
     $lHint.AutoSize = $false
     $lHint.Location = New-Object Drawing.Point(24, 132)
     $lHint.Size = New-Object Drawing.Size(1012, 20)
+    $lHint.Anchor = 'Top, Left, Right'
     $lHint.Font = $FBody
     $lHint.ForeColor = $script:C.Muted
     $lHint.Text = 'Введите домен или вставьте ссылку — при вводе покажу, что уже есть в списке.'
@@ -3127,7 +3664,7 @@ function Show-DomainEditor {
     $pSug = New-Object Windows.Forms.Panel
     $pSug.Location = New-Object Drawing.Point(24, 230)
     $pSug.Size = New-Object Drawing.Size(720, 168)
-    $pSug.BackColor = $script:C.Bg
+    $pSug.BackColor = [Drawing.Color]::FromArgb(48, 43, 53)
     $pSug.Visible = $false
     $pSug.Add_Paint({
         param($s, $e)
@@ -3145,6 +3682,7 @@ function Show-DomainEditor {
         } catch { }
     })
     $dlg.Controls.Add($pSug)
+Set-RoundRegion $pSug 9
 
     $lSugTitle = New-Object ShadowLabel
     $lSugTitle.AutoSize = $false
@@ -3180,11 +3718,13 @@ function Show-DomainEditor {
     $txtFilter = New-Object Windows.Forms.TextBox
     $txtFilter.Location = New-Object Drawing.Point(24, 192)
     $txtFilter.Size = New-Object Drawing.Size(1012, 30)
+    $txtFilter.Anchor = 'Top, Left, Right'
     $txtFilter.BackColor = $script:C.Card2
     $txtFilter.ForeColor = $script:C.Text
     $txtFilter.BorderStyle = 'FixedSingle'
     $txtFilter.Font = $FBody
     $dlg.Controls.Add($txtFilter)
+Add-RoundField $dlg $txtFilter
 
     $pDomFrame = New-Object Windows.Forms.Panel
     $pDomFrame.Location = New-Object Drawing.Point(23, 229)
@@ -3193,11 +3733,14 @@ function Show-DomainEditor {
     $pDomFrame.BackColor = $script:C.Card
     $pDomFrame.Add_Paint({
         param($s, $e)
-        $pen = New-Object Drawing.Pen($script:C.Line, 2)
-        $e.Graphics.DrawRectangle($pen, 1, 1, ($s.Width - 3), ($s.Height - 3))
-        $pen.Dispose()
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            Fill-RoundBlock $g 1 1 ([single]($s.Width - 2)) ([single]($s.Height - 2)) 12 $script:C.Card $script:C.Line 2
+        } catch { }
     })
     $dlg.Controls.Add($pDomFrame)
+    Set-RoundRegion $pDomFrame 12
 
     $lstDomains = New-Object SlimListBox
     $lstDomains.Location = New-Object Drawing.Point(25, 231)
@@ -3206,6 +3749,7 @@ function Show-DomainEditor {
     $lstDomains.BackColor = $script:C.Card
     $lstDomains.ForeColor = $script:C.Text
     $lstDomains.BorderStyle = 'None'
+    # skruglennye ugli teper' u vidimovoy oblasti (viewport v Add-SlimScroll)
     $lstDomains.Font = $FMono
     $lstDomains.SelectionMode = 'MultiExtended'
     $lstDomains.IntegralHeight = $false
@@ -3214,7 +3758,7 @@ function Show-DomainEditor {
     $lstDomains.Add_DrawItem({ param($s, $e) & $drawRow $s $e $false })
     $dlg.Controls.Add($lstDomains)
     $lstDomains.BringToFront()
-    $script:DomScroll = Add-SlimScroll $lstDomains $dlg
+    $script:DomScroll = Add-SlimScroll $lstDomains $dlg 10
 
     $lNote = New-Object ShadowLabel
     $lNote.AutoSize = $false
@@ -3257,8 +3801,9 @@ function Show-DomainEditor {
         if ($script:SugOpen -and $script:DomBase) {
             $pDomFrame.Top = $script:DomBase.FT
             $pDomFrame.Height = $script:DomBase.FH
-            $lstDomains.Top = $script:DomBase.LT
-            $lstDomains.Height = $script:DomBase.LH
+            $vpD = $script:DomScroll.Tag.vp
+            $vpD.Top = $script:DomBase.LT
+            Set-SlimView $script:DomScroll $vpD.Width $script:DomBase.LH
             $script:SugOpen = $false
         }
         $pSug.Visible = $false
@@ -3266,17 +3811,19 @@ function Show-DomainEditor {
 
     function Open-Suggest([int]$h) {
         if (-not $script:SugOpen) {
+            $vpD = $script:DomScroll.Tag.vp
             $script:DomBase = @{
                 FT = $pDomFrame.Top; FH = $pDomFrame.Height
-                LT = $lstDomains.Top; LH = $lstDomains.Height
+                LT = $vpD.Top; LH = $vpD.Height
             }
             $script:SugOpen = $true
         }
         $shift = $h + 10
         $pDomFrame.Top = $script:DomBase.FT + $shift
         $pDomFrame.Height = [Math]::Max(150, ($script:DomBase.FH - $shift))
-        $lstDomains.Top = $pDomFrame.Top + 2
-        $lstDomains.Height = $pDomFrame.Height - 4
+        $vpD = $script:DomScroll.Tag.vp
+        $vpD.Top = $pDomFrame.Top + 2
+        Set-SlimView $script:DomScroll $vpD.Width ([Math]::Max(100, ($pDomFrame.Height - 4)))
         $pSug.Visible = $true
         $pSug.BringToFront()
     }
@@ -3306,13 +3853,8 @@ function Show-DomainEditor {
             $rows = [Math]::Min(6, $sim.Count)
             $h = 36 + $rows * $lstSug.ItemHeight + 12
             $pSug.Size = New-Object Drawing.Size(720, $h)
-            $lstSug.Size = New-Object Drawing.Size(674, ($h - 46))
+            Set-SlimView $script:SugScroll 674 ($h - 46)
             Open-Suggest $h
-            if ($script:SugScroll) {
-                $script:SugScroll.Top = $lstSug.Top + 2
-                $script:SugScroll.Height = [Math]::Max(30, ($lstSug.Height - 4))
-                Update-SlimScroll $script:SugScroll
-            }
         } else {
             $lHint.ForeColor = $script:C.Muted
             $lHint.Text = 'новый домен — можно добавлять'
@@ -3427,7 +3969,7 @@ function Show-ServerDialog {
     $dlg.ForeColor = $script:C.Text
     $dlg.Font = $FBody
     $dlg.ShowInTaskbar = $false
-    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle) })
+    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle); [Dark]::Round($dlg.Handle) })
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $t1 = New-Object ShadowLabel
@@ -3457,6 +3999,7 @@ function Show-ServerDialog {
     $inpSrv.BorderStyle = 'FixedSingle'
     $inpSrv.Font = $FMono
     $dlg.Controls.Add($inpSrv)
+Add-RoundField $dlg $inpSrv
 
     $hNote = New-Object ShadowLabel
     $hNote.AutoSize = $false
@@ -3690,10 +4233,9 @@ function Start-SubRefresh {
     try {
         $script:SubProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -WindowStyle Hidden -PassThru
         Log 'проверяю подписку: срок и новые серверы…'
-        Set-Snake $true 'subs'
+        # u "Podpiski" net animacii: knopka dolzhna ostavatsya spokojnoj
     } catch {
         $script:SubProc = $null
-        Set-Snake $false 'subs'
         Log ('не смог запустить проверку подписки: ' + $_.Exception.Message)
     }
 }
@@ -3712,7 +4254,6 @@ function Complete-SubRefresh {
     } catch { }
     $script:SubProc = $null
     $script:SubWaitTo = $null
-    Set-Snake $false 'subs'
     if (!$raw -or !$raw.Trim()) {
         Log 'подписка не ответила — попробуйте позже'
         Update-SubBadge
@@ -3734,7 +4275,7 @@ function Complete-SubRefresh {
         $sel = ''
         if ($lstServers.SelectedIndex -ge 0) { $sel = $lstServers.Items[$lstServers.SelectedIndex].Key }
         Refresh-Servers $sel
-        Log ('серверов теперь: ' + (Get-Servers).Count)
+        Log ('серверов теперь: ' + (Get-VisibleServers))
     }
     Update-SubBadge
 }
@@ -3751,7 +4292,7 @@ function Show-SubscriptionDialog {
     $dlg.ForeColor = $script:C.Text
     $dlg.Font = $FBody
     $dlg.ShowInTaskbar = $false
-    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle) })
+    $dlg.Add_Shown({ [Dark]::Title($dlg.Handle); [Dark]::Round($dlg.Handle) })
     if ($form.Icon) { $dlg.Icon = $form.Icon }
 
     $t1 = New-Object ShadowLabel
@@ -3782,6 +4323,7 @@ function Show-SubscriptionDialog {
     $inpUrl.BorderStyle = 'FixedSingle'
     $inpUrl.Font = $FMono
     $dlg.Controls.Add($inpUrl)
+Add-RoundField $dlg $inpUrl
 
     $s = Get-Settings
     $saved = @()
@@ -3812,6 +4354,7 @@ function Show-SubscriptionDialog {
     $inpHwid.Font = $FMono
     if ($s -and $s.hwid) { $inpHwid.Text = $s.hwid }
     $dlg.Controls.Add($inpHwid)
+Add-RoundField $dlg $inpHwid
 
     $hNote = New-Object ShadowLabel
     $hNote.AutoSize = $false
@@ -3827,7 +4370,16 @@ function Show-SubscriptionDialog {
     $cardSub.Location = New-Object Drawing.Point(24, 264)
     $cardSub.Size = New-Object Drawing.Size(632, 236)
     $cardSub.BackColor = $script:C.Card
+    $cardSub.Add_Paint({
+        param($s, $e)
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            Fill-RoundBlock $g 1 1 ([single]($s.Width - 2)) ([single]($s.Height - 2)) 12 $script:C.Card $script:C.Line 2
+        } catch { }
+    })
     $dlg.Controls.Add($cardSub)
+    Set-RoundRegion $cardSub 12
 
     $tSub = New-Object ShadowLabel
     $tSub.AutoSize = $true
@@ -4123,7 +4675,7 @@ function Show-SubscriptionDialog {
         & $render
         $keepKey = Get-Selected
         Refresh-Servers $(if ($keepKey) { Get-ServerKey $keepKey } else { '' })
-        Log ('серверов теперь: ' + (Get-Servers).Count)
+        Log ('серверов теперь: ' + (Get-VisibleServers))
         Update-SubBadge
     })
 
@@ -4214,7 +4766,10 @@ $txtAdd.Add_KeyDown({
     if ($e.KeyCode -eq 'Return') { $e.SuppressKeyPress = $true; $btnQuickAdd.PerformClick() }
 })
 
-$btnAllDom.Add_Click({ Show-DomainEditor })
+$btnAllDom.Add_Click({
+    # okno redaktora modealnoe: oshibku pishem v log, inache ona terjaetsja
+    try { Show-DomainEditor } catch { Write-UiError 'dom-editor' $_.Exception }
+})
 
 $btnSub.Add_Click({ Show-SubscriptionDialog })
 
@@ -4253,10 +4808,12 @@ $form.Add_FormClosing({
     # При выключении Windows времени мало: сначала снимаем системный прокси
     # (это две записи в реестр), и только потом гасим xray с ожиданием до 3 с.
     # Иначе Windows успевает убить процесс, и прокси остаётся включённым на мёртвый порт.
+    # Сторож останавливается ПОСЛЕ прокси: если снять прокси не удалось, он сделает это сам.
     try {
         $bak = Join-Path $script:Run 'proxy-backup.json'
         if (Test-Path $bak) { Disable-SystemProxy | Out-Null }
     } catch { }
+    try { Stop-ProxyWatchdog } catch { }
     try {
         [IO.File]::AppendAllText((Join-Path $script:Run 'shutdown.log'),
             ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  exit: ' + $why + "`r`n"),
@@ -4268,7 +4825,10 @@ $form.Add_FormClosing({
 $form.Add_Shown({
     trap { Write-UiError 'shown' $_.Exception; break }
     Ensure-GuardAutostart
+    # ostavshijsya storozh ot ubity proshlyj raz ekzemplyar
+    Stop-ProxyWatchdog
     [Dark]::Title($form.Handle)
+    [Dark]::Round($form.Handle)
     $s = Get-Settings
     Set-Mode $(if ($s.mode -eq 'smart') { 'smart' } else { 'global' })
     Refresh-Servers $s.server
@@ -4278,7 +4838,7 @@ $form.Add_Shown({
     }
     Update-State
     Log 'NOMIND Connect готов'
-    Log ('серверов: ' + (Get-Servers).Count + '   ·   сайтов через VPN: ' + (Get-Domains).Count)
+    Log ('серверов: ' + (Get-VisibleServers) + '   ·   сайтов через VPN: ' + (Get-Domains).Count)
     Log '«Проверить все» — пинг всех серверов · «Тест узла» — только выбранного'
 
     Update-SubBadge
@@ -4308,7 +4868,7 @@ $form.Add_Shown({
 
     # avtoping: v fone, chtoby okno ne lagalo
     $script:PingWatch = New-Object Windows.Forms.Timer
-    $script:PingWatch.Interval = 700
+    # 350 ms: pingi poyavlyayutsya po mere gotovnosti, no ne "pachkoy"
     $script:PingWatch.Add_Tick({
         trap {
             try { [IO.File]::AppendAllText((Join-Path $script:Run 'gui.err.log'), ((Get-Date -Format 'HH:mm:ss') + '  watch at: ' + $_.InvocationInfo.PositionMessage + "`r`n"), (New-Object Text.UTF8Encoding($true))) } catch { }
@@ -4321,19 +4881,21 @@ $form.Add_Shown({
             foreach ($k in @(Read-PingScan)) { Set-PingInPlace $k -Defer }
             $script:PingProcs = @()
             $script:PingWaitTo = $null
-            Set-Snake $false 'ping'
+            $script:PingActive = $false
+            $script:PingPending = @{}
+            Set-PillBusy $btnTest $false
             Update-PingButton
             Refresh-Servers
             $alive = @($script:Real.Keys | Where-Object { $script:Real[$_] -ge 0 }).Count
-            Log ('проверка готова: грузят ' + $alive + ' из ' + (Get-Servers).Count)
+            Log ('проверка готова: грузят ' + $alive + ' из ' + (Get-VisibleServers))
             $st = Get-State
             if (!$st.Running) { $lblInfo.Text = 'выберите сервер и нажмите «подключить»' }
             Update-State
             return
         }
-        foreach ($k in @(Read-PingScan)) { Set-PingInPlace $k -Defer }
-        # Odna pererisovka na tik vmesto odnoj na uzel.
-        try { $lstServers.Invalidate() } catch { }
+        foreach ($k in @(Read-PingScan)) { Set-PingInPlace $k }
+        # Pererisovyvaem tolko izmenivshiesya stroki: polnyj Invalidate kazhdye
+        # 700 ms zastavlyal spisok migat pri potoke pongov.
     })
     $script:PingWatch.Start()
 
@@ -4401,6 +4963,21 @@ $form.Add_Shown({
                 return
             }
             if ($u.Available) {
+                # Результат проверки лежит в runtime и его можно подменить локально.
+                # Поэтому подпись манифеста перепроверяем здесь, в самом GUI.
+                $m = [pscustomobject]@{
+                    version   = [string]$u.Version
+                    sha256    = [string]$u.Sha256
+                    url       = [string]$u.Url
+                    published = [string]$u.Published
+                    signature = [string]$u.Signature
+                }
+                if (!(Test-ManifestFields $m) -or !(Test-UpdateSignature $m)) {
+                    Write-UpdLog 'update result rejected: manifest signature is not valid'
+                    Log 'обновление отклонено: подпись не совпала'
+                    if ($manual) { Show-NomindBox -Title 'обновление' -Message 'Результат проверки обновлений не подписан — обновление отклонено.' -Danger | Out-Null }
+                    return
+                }
                 Write-UpdLog ('available: ' + $u.Version + ' (current ' + $u.Current + ')')
                 Log ('доступно обновление ' + $u.Version)
                 if (!$script:UpdPrompted) {
@@ -4565,6 +5142,7 @@ try {
     $bak = Join-Path $script:Run 'proxy-backup.json'
     if (Test-Path $bak) { Disable-SystemProxy | Out-Null }
 } catch { }
+try { Stop-ProxyWatchdog } catch { }
 try { Stop-Engine | Out-Null } catch { }
 
 # vyhod: ubiraem ikonku iz treya i otpuskaem mutex

@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.4",
-    "url":  "https://github.com/NOMIND74/nomind-connect/releases/download/v1.0.4/NOMIND-Connect-Setup.exe",
-    "sha256":  "a2a3f6813b050a32ba43e913de9692eb7bcb8cf02f4a170163fad3fad4cae199",
-    "published":  "2026-11-26",
-    "notes":  "Кнопка проверки обновлений: ровная заливка и отступы.",
-    "signature":  "B9mZnUB7xEEq9uQufuq5psmhp4bq6NBgl7P794xi2l8cdJuoh1U3O3i+ZZF0AbszWhdJC6CgHwhp59MnKludhQ=="
+    "version":  "1.0.5",
+    "url":  "https://github.com/NOMIND74/nomind-connect/releases/download/v1.0.5/NOMIND-Connect-Setup.exe",
+    "sha256":  "846192f042428a67e58d8de83cd1903a908b92cefaa1c9458e8ba6140301723f",
+    "published":  "2026-11-29",
+    "notes":  "**Что нового в 1.0.5**\n\n- Прокрутка списка стала плавной: строки рисуются из кэша, при скролле больше нет мерцания и резких скачков.\n- Новые шрифты: Playfair Display для заголовков, Manrope для текста, JetBrains Mono для адресов и пингов.\n- «Сайты через VPN»: список больше не исчезает, поле поиска и подсказка растягиваются по ширине окна, все кнопки видны и на маленьком экране.\n- Если приложение закрыть через диспетчер задач или оно упадёт, сторож за пару секунд снимет системный прокси и погасит Xray — интернет вернётся сам.\n- Установщик собирается по строгому списку файлов и не может перезаписать `servers.json`, `settings.json` и `domains.txt`. Обновление дополнительно проверяет подпись манифеста в самом приложении.\n\n**Обновление**: приложение предложит установку само; серверы, подписки и список сайтов сохранятся.\n",
+    "signature":  "jfv8JP6KisXTZ4xMkz2qZK8JPjPUsXgkHkWW7aNgQX377h/JGikevyTFyiXxO7vkzSqbJPoZJPJt39xBj8SVFw=="
 }

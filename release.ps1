@@ -19,6 +19,7 @@ Examples:
 param(
     [string]$Version,
     [string]$Notes,
+    [string]$NotesFile,
     [switch]$Draft,
     [switch]$SkipBuild,
     [switch]$SkipCommit
@@ -38,6 +39,14 @@ if (!$Version) {
 }
 if ($Version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$') { Fail ('bad version: ' + $Version) }
 
+# Notes from a file are read as UTF-8 explicitly: a .ps1 or console with a
+# non-UTF-8 code page would otherwise turn Russian text into mojibake.
+if ($NotesFile) {
+    $nf = (Resolve-Path -LiteralPath $NotesFile -ErrorAction Stop).Path
+    $Notes = [IO.File]::ReadAllText($nf, [Text.Encoding]::UTF8)
+}
+if (!$Notes) { $Notes = '' }
+
 # --- repository ---
 $gh = 'gh'
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -52,9 +61,26 @@ if ($up -match "\`$script:UpdateRepo\s*=\s*'OWNER/") {
 }
 
 # --- build ---
+# version.txt pishem DO sborki: build-installer.ps1 beret versiyu imenno ottuda.
+# Inache manifest podpisyvaetsya kak 1.0.5, a vnutri ustanovshchika ostaetsya 1.0.4.
+$versionFile = Join-Path $root 'version.txt'
+$prevVersion = ''
+if (Test-Path -LiteralPath $versionFile) { $prevVersion = ([IO.File]::ReadAllText($versionFile)).Trim() }
 if (!$SkipBuild) {
-    & (Join-Path $root 'build-installer.ps1')
-    if ($LASTEXITCODE -ne 0) { Fail 'build failed' }
+    [IO.File]::WriteAllText($versionFile, ($Version + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+    try {
+        & (Join-Path $root 'build-installer.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+        $builtFile = Join-Path $root 'dist\NOMIND Connect\version.txt'
+        if (!(Test-Path -LiteralPath $builtFile)) { throw 'built package has no version.txt' }
+        $built = ([IO.File]::ReadAllText($builtFile)).Trim()
+        if ($built -ne $Version) { throw ('installer version mismatch: built ' + $built + ', expected ' + $Version) }
+    } catch {
+        if ($prevVersion) {
+            [IO.File]::WriteAllText($versionFile, ($prevVersion + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+        }
+        throw
+    }
 }
 if (!(Test-Path -LiteralPath $setup)) { Fail ('installer not found: ' + $setup) }
 
@@ -105,10 +131,15 @@ if (!$SkipCommit) {
 }
 
 # --- GitHub release ---
+# Notes go through a UTF-8 file: native argument encoding on Windows is not
+# reliable for non-ASCII text (the release page would get mojibake).
+$notesFile = Join-Path $env:TEMP ('nomind-release-notes-' + $Version + '.md')
+[IO.File]::WriteAllText($notesFile, $Notes, (New-Object Text.UTF8Encoding($false)))
 $relArgs = @('release', 'create', ('v' + $Version), $setup, $manifestFile,
-             '--title', ('NOMIND Connect ' + $Version), '--notes', $Notes)
+             '--title', ('NOMIND Connect ' + $Version), '--notes-file', $notesFile)
 if ($Draft) { $relArgs += '--draft' }
 & $gh @relArgs
 if ($LASTEXITCODE -ne 0) { Fail 'gh release create failed' }
+Remove-Item -LiteralPath $notesFile -Force -ErrorAction SilentlyContinue
 
 Write-Host ('release: published v' + $Version + ' to ' + $repo) -ForegroundColor Green
