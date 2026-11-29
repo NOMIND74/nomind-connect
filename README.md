@@ -274,6 +274,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Notes "что
 - Манифест содержит версию, ссылку, хеш, дату и заметки; подпись покрывает все эти поля,
   поэтому подменить ссылку или хеш без приватного ключа нельзя.
 
+### Подпись кода (SmartScreen)
+
+Манифест обновлений подписан всегда, а сам `Setup.exe` подписывается Authenticode только
+если в системе есть сертификат подписи кода. Без него Windows показывает «Неизвестный
+издатель» — это ограничение цены сертификата, а не кода.
+
+Когда сертификат появится (OV/EV или Trusted Signing), достаточно установить его в
+`Cert:\CurrentUser\My` — сборщик найдёт единственный сертификат сам. Либо задать явно:
+
+```powershell
+$env:NOMIND_SIGN_THUMBPRINT = '0123ABCD...'          # отпечаток сертификата
+# или
+$env:NOMIND_SIGN_PFX = 'C:\keys\nomind.pfx'
+$env:NOMIND_SIGN_PFX_PASSWORD = '...'
+powershell -File build-installer.ps1
+```
+
+Подписываются и `Setup.exe`, и `NOMIND Connect.exe` (ярлык), ставится метка времени
+DigiCert. Проверить: `Get-AuthenticodeSignature .\NOMIND-Connect-Setup.exe` → `Valid`.
+Отключить подпись принудительно: `$env:NOMIND_NO_SIGN = '1'`.
+
 ## Перенос на другой компьютер (портативная сборка)
 Готовая папка `dist\NOMIND Connect\` (и архив `NOMIND-Connect-portable.zip`) запускается
 без установки с флешки или из любой папки:

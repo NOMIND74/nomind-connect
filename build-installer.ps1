@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$Makensis = (Join-Path $env:TEMP 'opencode\nsis2\nsis-3.11\makensis.exe')
+    [string]$Makensis = (Join-Path $env:TEMP 'opencode\nsis2\nsis-3.11\makensis.exe'),
+    [string[]]$SignPath = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -7,6 +8,72 @@ $root = $PSScriptRoot
 $dist = Join-Path $root 'dist\NOMIND Connect'
 $inst = Join-Path $root 'installer'
 $stage = Join-Path $inst 'stage'
+
+# ---------- Authenticode signing (optional) ----------
+# SmartScreen shows "unknown publisher" for unsigned installers, and the only
+# fix is a real code-signing certificate. Until one is installed the build works
+# exactly as before; once it is, the same build signs the launcher and Setup.exe.
+#   NOMIND_SIGN_THUMBPRINT    certificate thumbprint (CurrentUser/LocalMachine)
+#   NOMIND_SIGN_PFX           path to .pfx (+ NOMIND_SIGN_PFX_PASSWORD)
+#   NOMIND_SIGN_TIMESTAMP     timestamp server (default: DigiCert)
+#   NOMIND_NO_SIGN=1          build unsigned even if a certificate is present
+$script:SignTimestamp = if ($env:NOMIND_SIGN_TIMESTAMP) { $env:NOMIND_SIGN_TIMESTAMP } else { 'http://timestamp.digicert.com' }
+
+function Get-SigningCertificate {
+    if ($env:NOMIND_NO_SIGN -eq '1') { return $null }
+    if ($env:NOMIND_SIGN_THUMBPRINT) {
+        $c = Get-ChildItem Cert:\CurrentUser\My, Cert:\LocalMachine\My -CodeSigningCert -ErrorAction SilentlyContinue |
+            Where-Object { $_.Thumbprint -eq $env:NOMIND_SIGN_THUMBPRINT -and $_.HasPrivateKey } | Select-Object -First 1
+        if (!$c) { throw ('signing certificate not found: ' + $env:NOMIND_SIGN_THUMBPRINT) }
+        return $c
+    }
+    if ($env:NOMIND_SIGN_PFX) {
+        $p = $env:NOMIND_SIGN_PFX
+        if (!(Test-Path -LiteralPath $p)) { throw ('pfx file not found: ' + $p) }
+        if ($env:NOMIND_SIGN_PFX_PASSWORD) {
+            $sec = ConvertTo-SecureString $env:NOMIND_SIGN_PFX_PASSWORD -AsPlainText -Force
+            return (Get-PfxCertificate -FilePath $p -Password $sec)
+        }
+        return (Get-PfxCertificate -FilePath $p)
+    }
+    $all = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |
+        Where-Object { $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) })
+    if ($all.Count -eq 1) { return $all[0] }
+    return $null
+}
+
+function Invoke-SignFile([string]$file, $cert) {
+    $sig = $null
+    try {
+        $sig = Set-AuthenticodeSignature -FilePath $file -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $script:SignTimestamp
+    } catch {
+        # timestamp server unavailable: a signature without a timestamp is still valid
+        $sig = Set-AuthenticodeSignature -FilePath $file -Certificate $cert -HashAlgorithm SHA256
+    }
+    $v = Get-AuthenticodeSignature -FilePath $file
+    if ($v.Status -eq 'NotSigned' -or $v.Status -eq 'HashMismatch') {
+        throw ('signature was not applied: ' + $file + ' (' + $v.Status + ')')
+    }
+    $subj = ''
+    if ($v.SignerCertificate) { $subj = $v.SignerCertificate.Subject }
+    Write-Host ('sign: ' + (Split-Path -Leaf $file) + ' -> ' + $v.Status + '  ' + $subj)
+    if ($v.Status -ne 'Valid') {
+        Write-Host 'sign: warning: certificate chain is not trusted here (self-signed or root missing)' -ForegroundColor Yellow
+    }
+    return $v
+}
+
+# CLI mode for testing the signing path without a full build:
+#   .\build-installer.ps1 -SignPath C:\temp\file.exe
+if ($SignPath.Count -gt 0) {
+    $signCert = Get-SigningCertificate
+    if (!$signCert) { throw 'no code-signing certificate found (set NOMIND_SIGN_THUMBPRINT or NOMIND_SIGN_PFX)' }
+    foreach ($f in $SignPath) {
+        if (!(Test-Path -LiteralPath $f)) { throw ('file to sign not found: ' + $f) }
+        Invoke-SignFile ([IO.Path]::GetFullPath($f)) $signCert | Out-Null
+    }
+    return
+}
 
 if (!(Test-Path $Makensis)) { throw "Не найден makensis.exe: $Makensis" }
 # makensis.exe в корне — это лаунчер, ему нужен Bin\makensis.exe
@@ -38,6 +105,16 @@ if (Test-Path $fontsSrc) {
     if (Test-Path $fontsDst) { Remove-Item $fontsDst -Recurse -Force }
     New-Item -ItemType Directory -Path $fontsDst -Force | Out-Null
     Copy-Item (Join-Path $fontsSrc '*') $fontsDst -Recurse -Force
+}
+
+# 1b. Подпись лаунчера (если есть сертификат): ярлык на рабочем столе тоже
+# должен показывать издателя, а не «неизвестную программу».
+$signCert = Get-SigningCertificate
+$launcher = Join-Path $dist 'NOMIND Connect.exe'
+if ($signCert) {
+    if (Test-Path -LiteralPath $launcher) { Invoke-SignFile $launcher $signCert | Out-Null }
+} else {
+    Write-Host 'sign: no code-signing certificate, build stays unsigned' -ForegroundColor Yellow
 }
 
 # 2. Staging tol'ko po yavnomu allowlist. Katalog dist mozhet soderzhat' lichnye
@@ -142,6 +219,8 @@ try {
 
 $setup = Join-Path $root 'NOMIND-Connect-Setup.exe'
 if (!(Test-Path $setup)) { throw 'Установщик не создан' }
+# 4a. Подпись установщика — это и есть то, что проверяет SmartScreen.
+if ($signCert) { Invoke-SignFile $setup $signCert | Out-Null }
 
 # 5. Портативный архив (та же чистая начинка, без runtime-логов и .bak)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
