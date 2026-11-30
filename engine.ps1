@@ -5,6 +5,8 @@
     [string]$Url = '',
     [string]$Sha = '',
     [string]$Ver = '',
+    [string]$UpdUrl = '',
+    [string]$UpdSha = '',
     [int]$Part = 0,
     [int]$Parts = 1,
     [string]$RootDir = '',
@@ -1270,6 +1272,34 @@ if ($Action) {
                 $u = [pscustomobject]@{ Version = $Ver; Url = $Url; Sha256 = $Sha }
                 $res.Path = Save-UpdateInstaller $u
                 $res.Ok = $true
+            } catch {
+                $res.Error = $_.Exception.Message
+            }
+            $json = $res | ConvertTo-Json -Depth 4
+            if ($OutFile) { Write-Utf8 $OutFile $json } else { $json }
+        }
+        # In-place update package: progress is written to the same OutFile so the
+        # UI can show a percentage while the download is running.
+        'updatepkg' {
+            . (Join-Path $script:Root 'updater.ps1')
+            $res = [pscustomobject]@{ Ok = $false; Path = ''; Error = ''; Progress = 0 }
+            $write = {
+                param($d)
+                if (!$OutFile) { return }
+                for ($i = 0; $i -lt 6; $i++) {
+                    try { Write-Utf8 $OutFile ($d | ConvertTo-Json -Depth 4); return } catch { Start-Sleep -Milliseconds 80 }
+                }
+            }
+            $step = {
+                param($pct)
+                $res.Progress = [int]$pct
+                & $write $res
+            }
+            try {
+                $u = [pscustomobject]@{ Version = $Ver; Url = $UpdUrl; Sha256 = $UpdSha }
+                $res.Path = Save-UpdatePackage $u $step
+                $res.Ok = $true
+                $res.Progress = 100
             } catch {
                 $res.Error = $_.Exception.Message
             }

@@ -54,6 +54,7 @@ try {
         'nomind.ico',
         'nomind.png',
         'installer/installer.nsi',
+        'installer/update.nsi',
         'servers.sample.json',
         'settings.sample.json',
         'domains.sample.txt',

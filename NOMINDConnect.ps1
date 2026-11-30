@@ -2649,6 +2649,7 @@ $script:UpdPrompted = $false
 $script:UpdManual = $false
 $script:UpdWaitTo = $null
 $script:UpdFetchWaitTo = $null
+$script:UpdPendingIsPkg = $false
 
 # Odin argument dochernego processa, zhestko v kavychkah. Kazhdoe znachenie
 # peredaetsya otdelno: nikakie dannye iz seti ne skleivayutsya v odnu stroku.
@@ -2737,16 +2738,29 @@ function Start-UpdateFetch($u) {
     if ($script:UpdFetchProc -and !$script:UpdFetchProc.HasExited) { return }
     $script:UpdPending = $u
     $script:UpdFetchWaitTo = $null
+    # In-place package when the manifest provides one (and its signature is
+    # valid); otherwise the classic installer for older channels.
+    $isPkg = [bool]$u.UpdAvailable
+    $script:UpdPendingIsPkg = $isPkg
     try { Remove-Item $script:UpdFetchFile -Force -ErrorAction SilentlyContinue } catch { }
     try {
-        $script:UpdFetchProc = Start-EngineChild @(
-            '-Action', 'updatefetch',
-            '-Ver', ([string]$u.Version),
-            '-Sha', ([string]$u.Sha256),
-            '-Url', ([string]$u.Url)
-        ) $script:UpdFetchFile
+        if ($isPkg) {
+            $script:UpdFetchProc = Start-EngineChild @(
+                '-Action', 'updatepkg',
+                '-Ver', ([string]$u.Version),
+                '-UpdSha', ([string]$u.UpdSha256),
+                '-UpdUrl', ([string]$u.UpdUrl)
+            ) $script:UpdFetchFile
+        } else {
+            $script:UpdFetchProc = Start-EngineChild @(
+                '-Action', 'updatefetch',
+                '-Ver', ([string]$u.Version),
+                '-Sha', ([string]$u.Sha256),
+                '-Url', ([string]$u.Url)
+            ) $script:UpdFetchFile
+        }
         Log ('обновление: скачиваю версию ' + $u.Version)
-        try { $lblInfo.Text = 'скачиваю обновление…' } catch { }
+        try { $lblInfo.Text = 'скачиваю обновление… 0%' } catch { }
     } catch {
         $script:UpdFetchProc = $null
         Write-UpdLog ('cannot start download: ' + $_.Exception.Message)
@@ -2757,8 +2771,13 @@ function Start-UpdateFetch($u) {
 function Show-UpdatePrompt($u) {
     $msg = 'Доступна версия ' + $u.Version + ' (у вас ' + $u.Current + ').'
     if ($u.Notes) { $msg += "`r`n`r`n" + $u.Notes }
-    $msg += "`r`n`r`nСкачать и установить?"
-    Show-NomindBox -Title 'обновление' -Message $msg -Yes 'Скачать' -No 'Позже' | Out-Null
+    if ($u.UpdAvailable) {
+        $msg += "`r`n`r`nОбновление встанет на место: программа закроется, файлы заменятся и она откроется снова новой версией. Серверы, настройки и список сайтов останутся на месте."
+        Show-NomindBox -Title 'обновление' -Message $msg -Yes 'Обновить' -No 'Позже' | Out-Null
+    } else {
+        $msg += "`r`n`r`nСкачать и установить?"
+        Show-NomindBox -Title 'обновление' -Message $msg -Yes 'Скачать' -No 'Позже' | Out-Null
+    }
     if ($script:BoxResult -eq 'Yes') { Start-UpdateFetch $u }
     else { try { $lblInfo.Text = 'обновление отложено' } catch { } }
 }
@@ -2766,14 +2785,16 @@ function Show-UpdatePrompt($u) {
 function Complete-UpdateFetch {
     $r = Read-UpdateJson $script:UpdFetchFile
     $u = $script:UpdPending
+    $isPkg = [bool]$script:UpdPendingIsPkg
     $script:UpdFetchProc = $null
+    $script:UpdPendingIsPkg = $false
     if (!$r) {
         Write-UpdLog 'download result is unreadable'
         Log 'обновление: не смог прочитать результат загрузки'
         return
     }
     if (!$r.Ok -or !$r.Path -or !(Test-Path ([string]$r.Path))) {
-        $err = if ($r.Error) { [string]$r.Error } else { 'установщик не найден' }
+        $err = if ($r.Error) { [string]$r.Error } else { 'файл обновления не найден' }
         Write-UpdLog ('download failed: ' + $err)
         Log ('обновление: ' + $err)
         Show-NomindBox -Title 'обновление' -Message ('Не удалось скачать обновление: ' + $err) -Danger | Out-Null
@@ -2783,47 +2804,216 @@ function Complete-UpdateFetch {
     # доверяем только ожидаемому имени в %TEMP% и заново сверяем SHA-256,
     # полученный из подписанного манифеста ($u).
     $ver = if ($u) { [string]$u.Version } else { '' }
-    $sha = if ($u) { [string]$u.Sha256 } else { '' }
     $verClean = $ver -replace '[^0-9.]', ''
-    $expected = Join-Path $env:TEMP ('NOMIND-Connect-Setup-' + $verClean + '.exe')
+    if ($isPkg) {
+        $sha = if ($u) { [string]$u.UpdSha256 } else { '' }
+        $expected = Join-Path $env:TEMP ('NOMIND-Connect-Update-' + $verClean + '.exe')
+    } else {
+        $sha = if ($u) { [string]$u.Sha256 } else { '' }
+        $expected = Join-Path $env:TEMP ('NOMIND-Connect-Setup-' + $verClean + '.exe')
+    }
     $pathOk = $false
     try {
         $pathOk = ([IO.Path]::GetFullPath([string]$r.Path) -ieq [IO.Path]::GetFullPath($expected))
     } catch { $pathOk = $false }
     if (!$pathOk -or $sha -notmatch '^[0-9a-fA-F]{64}$') {
-        Write-UpdLog ('rejected installer path/hash: ' + [string]$r.Path)
-        Log 'обновление: установщик отклонён (путь или хеш не совпали)'
-        Show-NomindBox -Title 'обновление' -Message 'Установщик не прошёл проверку и не будет запущен.' -Danger | Out-Null
+        Write-UpdLog ('rejected update path/hash: ' + [string]$r.Path)
+        Log 'обновление: файл отклонён (путь или хеш не совпали)'
+        Show-NomindBox -Title 'обновление' -Message 'Файл обновления не прошёл проверку и не будет запущен.' -Danger | Out-Null
         return
     }
     $rehash = ''
     try { $rehash = (Get-FileHash -LiteralPath ([string]$r.Path) -Algorithm SHA256).Hash.ToLower() } catch { $rehash = '' }
     if ($rehash -ne $sha.ToLower()) {
         try { Remove-Item -LiteralPath ([string]$r.Path) -Force -ErrorAction SilentlyContinue } catch { }
-        Write-UpdLog 'rejected installer: hash mismatch before launch'
-        Log 'обновление: хеш установщика не совпал — файл удалён'
+        Write-UpdLog 'rejected update file: hash mismatch before launch'
+        Log 'обновление: хеш не совпал — файл удалён'
         Show-NomindBox -Title 'обновление' -Message 'Файл обновления повреждён и удалён. Попробуйте позже.' -Danger | Out-Null
         return
     }
     Write-UpdLog ('downloaded and verified: ' + $r.Path)
-    Show-NomindBox -Title 'обновление готово' -Message ('Обновление ' + $ver + " скачано и проверено.`r`n`r`nЗакрыть NOMIND Connect и запустить установщик?") -Yes 'Установить' -No 'Позже' | Out-Null
+    if ($isPkg) {
+        Show-NomindBox -Title 'обновление готово' -Message ('Обновление ' + $ver + " скачано и проверено.`r`n`r`nСейчас программа закроется, файлы заменятся и она откроется снова — уже новой версией.") -Yes 'Обновить сейчас' -No 'Позже' | Out-Null
+    } else {
+        Show-NomindBox -Title 'обновление готово' -Message ('Обновление ' + $ver + " скачано и проверено.`r`n`r`nЗакрыть NOMIND Connect и запустить установщик?") -Yes 'Установить' -No 'Позже' | Out-Null
+    }
     if ($script:BoxResult -ne 'Yes') {
         Log 'обновление: установка отложена'
         return
     }
-    # Перед установкой снимаем прокси и гасим xray: установщик перезапишет файлы.
+    # Перед установкой снимаем прокси и гасим xray: файлы будут перезаписаны.
+    # Сторожа останавливаем здесь же, чтобы он не поднял прокси в момент выхода.
     try { Disable-SystemProxy | Out-Null } catch { }
+    try { Stop-ProxyWatchdog } catch { }
     try { Stop-Engine | Out-Null } catch { }
-    try {
-        Start-Process -FilePath ([string]$r.Path)
-        Log ('обновление: запущен установщик ' + $ver)
-    } catch {
-        Write-UpdLog ('cannot start installer: ' + $_.Exception.Message)
-        Show-NomindBox -Title 'обновление' -Message ('Не удалось запустить установщик: ' + $_.Exception.Message) -Danger | Out-Null
-        return
+    if ($isPkg) {
+        try {
+            Start-InPlaceUpdate -Pkg ([string]$r.Path) -Version $ver
+            Log ('обновление: применяю ' + $ver + ' на месте')
+        } catch {
+            Write-UpdLog ('cannot start in-place update: ' + $_.Exception.Message)
+            Show-NomindBox -Title 'обновление' -Message ('Не удалось запустить обновление: ' + $_.Exception.Message) -Danger | Out-Null
+            return
+        }
+    } else {
+        try {
+            Start-Process -FilePath ([string]$r.Path)
+            Log ('обновление: запущен установщик ' + $ver)
+        } catch {
+            Write-UpdLog ('cannot start installer: ' + $_.Exception.Message)
+            Show-NomindBox -Title 'обновление' -Message ('Не удалось запустить установщик: ' + $_.Exception.Message) -Danger | Out-Null
+            return
+        }
     }
     $script:Exiting = $true
     $form.Close()
+}
+
+# ---------------- in-place update ----------------
+# Пакет уже скачан и проверен (ECDSA + SHA-256). Дальше нужен отдельный
+# процесс: GUI должен умереть, иначе файлы не заменить. Helper ждёт смерти
+# GUI, делает резервную копию программы, запускает тихий пакет, проверяет
+# version.txt и в случае неудачи откатывается. Логи — в %TEMP%.
+$script:ApplyUpdateScript = @'
+param(
+    [int]$WaitPid = 0,
+    [string]$AppDir = '',
+    [string]$Pkg = '',
+    [string]$Version = ''
+)
+$ErrorActionPreference = 'Continue'
+$log = Join-Path $env:TEMP 'NOMIND-Connect-update.log'
+function L([string]$m) {
+    try { ('{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) | Add-Content -LiteralPath $log -Encoding UTF8 } catch { }
+}
+L ('start pid=' + $WaitPid + ' ver=' + $Version)
+L ('appdir=' + $AppDir)
+L ('pkg=' + $Pkg)
+
+if (!(Test-Path -LiteralPath $Pkg)) { L 'package is missing'; return }
+if (!(Test-Path -LiteralPath (Join-Path $AppDir 'NOMINDConnect.ps1'))) { L 'app dir does not look like NOMIND Connect'; return }
+
+# 1) wait for the running instance
+$deadline = (Get-Date).AddSeconds(90)
+while ((Get-Date) -lt $deadline) {
+    if ($WaitPid -gt 0) {
+        $p = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
+        if (!$p) { break }
+    } else { break }
+    Start-Sleep -Milliseconds 200
+}
+L 'app process is gone'
+
+# 2) wait until no instance of THIS installation is running (a different copy
+#    in another folder must not block the update)
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Date) -lt $deadline) {
+    $busy = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            if (!$_.CommandLine) { return $false }
+            if ($_.CommandLine -notmatch 'NOMINDConnect\.ps1') { return $false }
+            return ($_.CommandLine.IndexOf($AppDir) -ge 0 -or
+                    $_.CommandLine.ToLower().Contains($AppDir.ToLower()))
+        })
+    if ($busy.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 300
+}
+
+# 3) writable?
+$writable = $false
+try {
+    $probe = Join-Path $AppDir ('.wt-' + [guid]::NewGuid().ToString('N'))
+    [IO.File]::WriteAllText($probe, 'ok')
+    Remove-Item -LiteralPath $probe -Force
+    $writable = $true
+} catch { $writable = $false }
+L ('writable=' + $writable)
+
+# 4) backup of program files: no user data, no runtime
+$backup = Join-Path $env:TEMP ('nomind-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$null = New-Item -ItemType Directory -Path $backup -Force
+$robo = Join-Path $env:SystemRoot 'System32\robocopy.exe'
+$null = & $robo $AppDir $backup /E /R:2 /W:1 /NFL /NDL /NJH /NJS /XF servers.json settings.json domains.txt /XD runtime
+L ('backup rc=' + $LASTEXITCODE + ' -> ' + $backup)
+
+# 5) apply the package
+$oldVer = ''
+try { $oldVer = ([IO.File]::ReadAllText((Join-Path $AppDir 'version.txt'))).Trim() } catch { }
+$pkgArgs = '/S /D=' + $AppDir
+$rc = -1
+try {
+    if ($writable) {
+        $p = Start-Process -FilePath $Pkg -ArgumentList $pkgArgs -Wait -PassThru -WindowStyle Hidden
+        $rc = [int]$p.ExitCode
+    } else {
+        L 'install dir is read-only, elevating'
+        $p = Start-Process -FilePath $Pkg -ArgumentList $pkgArgs -Wait -PassThru -Verb RunAs
+        $rc = [int]$p.ExitCode
+    }
+} catch { L ('apply failed: ' + $_.Exception.Message) }
+L ('apply rc=' + $rc)
+
+# 6) verify, roll back on failure
+$newVer = ''
+try { $newVer = ([IO.File]::ReadAllText((Join-Path $AppDir 'version.txt'))).Trim() } catch { }
+L ('version.txt=' + $newVer)
+$ok = ($rc -eq 0 -and $newVer -eq $Version)
+if (!$ok) {
+    L 'update failed, restoring backup'
+    $null = & $robo $backup $AppDir /E /R:2 /W:1 /NFL /NDL /NJH /NJS
+    L ('restore rc=' + $LASTEXITCODE)
+    $restored = ''
+    try { $restored = ([IO.File]::ReadAllText((Join-Path $AppDir 'version.txt'))).Trim() } catch { }
+    L ('restored version=' + $restored + ' (was ' + $oldVer + ')')
+    if ($restored -eq $oldVer) {
+        try { Remove-Item -LiteralPath $backup -Recurse -Force } catch { }
+    } else {
+        L ('backup kept for inspection: ' + $backup)
+    }
+} else {
+    try { Remove-Item -LiteralPath $backup -Recurse -Force } catch { }
+}
+
+# 7) start the app again
+$exe = Join-Path $AppDir 'NOMIND Connect.exe'
+$vbs = Join-Path $AppDir 'NOMINDConnect.vbs'
+try {
+    if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }
+    elseif (Test-Path -LiteralPath $vbs) { Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') }
+    else { L 'no launcher found' }
+} catch { L ('relaunch failed: ' + $_.Exception.Message) }
+L ('done ok=' + $ok)
+try { Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force } catch { }
+'@
+
+function Start-InPlaceUpdate([string]$Pkg, [string]$Version) {
+    if (!(Test-Path -LiteralPath $Pkg)) { throw 'пакет обновления не найден' }
+    $safeVer = ([string]$Version) -replace '[^0-9.]', ''
+    $helper = Join-Path $env:TEMP ('nomind-apply-update-' + $safeVer + '.ps1')
+    [IO.File]::WriteAllText($helper, $script:ApplyUpdateScript, (New-Object Text.UTF8Encoding($true)))
+
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $argLine = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+        '-File', (Quote-ChildArg $helper),
+        '-WaitPid', ([string]$PID),
+        '-AppDir', (Quote-ChildArg $script:Root),
+        '-Pkg', (Quote-ChildArg $Pkg),
+        '-Version', (Quote-ChildArg $safeVer)
+    ) -join ' '
+    $cmd = (Quote-ChildArg $ps) + ' ' + $argLine
+
+    # Отдельный процесс через WMI: он не является потомком GUI, поэтому не
+    # умирает вместе с ним и не наследует job-объекты лаунчера.
+    $started = $false
+    try {
+        $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } -ErrorAction Stop
+        if ($r -and [int]$r.ReturnValue -eq 0) { $started = $true }
+    } catch { }
+    if (!$started) {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden
+    }
+    Write-UpdLog ('in-place helper started: ' + $helper)
 }
 
 function Repaint-ServerRow([int]$i) {
@@ -4966,17 +5156,27 @@ $form.Add_Shown({
                 # Результат проверки лежит в runtime и его можно подменить локально.
                 # Поэтому подпись манифеста перепроверяем здесь, в самом GUI.
                 $m = [pscustomobject]@{
-                    version   = [string]$u.Version
-                    sha256    = [string]$u.Sha256
-                    url       = [string]$u.Url
-                    published = [string]$u.Published
-                    signature = [string]$u.Signature
+                    version      = [string]$u.Version
+                    sha256       = [string]$u.Sha256
+                    url          = [string]$u.Url
+                    published    = [string]$u.Published
+                    signature    = [string]$u.Signature
+                    updUrl       = [string]$u.UpdUrl
+                    updSha256    = [string]$u.UpdSha256
+                    updSignature = [string]$u.UpdSignature
                 }
                 if (!(Test-ManifestFields $m) -or !(Test-UpdateSignature $m)) {
                     Write-UpdLog 'update result rejected: manifest signature is not valid'
                     Log 'обновление отклонено: подпись не совпала'
                     if ($manual) { Show-NomindBox -Title 'обновление' -Message 'Результат проверки обновлений не подписан — обновление отклонено.' -Danger | Out-Null }
                     return
+                }
+                # Пакет «на месте» доверяем только при валидной второй подписи.
+                if ($m.updUrl -and !(Test-UpdatePackageSignature $m)) {
+                    Write-UpdLog 'in-place package rejected: signature is not valid'
+                    $u.UpdAvailable = $false
+                    $u.UpdUrl = ''
+                    $u.UpdSha256 = ''
                 }
                 Write-UpdLog ('available: ' + $u.Version + ' (current ' + $u.Current + ')')
                 Log ('доступно обновление ' + $u.Version)
@@ -4992,7 +5192,14 @@ $form.Add_Shown({
             return
         }
         if ($script:UpdFetchProc) {
-            if (!$script:UpdFetchProc.HasExited) { return }
+            if (!$script:UpdFetchProc.HasExited) {
+                # Пока качается пакет, показываем процент из файла прогресса.
+                $pr = Read-UpdateJson $script:UpdFetchFile
+                if ($pr -and $pr.Progress) {
+                    try { $lblInfo.Text = ('скачиваю обновление… ' + [int]$pr.Progress + '%') } catch { }
+                }
+                return
+            }
             if (!$script:UpdFetchWaitTo) { $script:UpdFetchWaitTo = (Get-Date).AddSeconds(1); return }
             if ((Get-Date) -lt $script:UpdFetchWaitTo) { return }
             $script:UpdFetchWaitTo = $null

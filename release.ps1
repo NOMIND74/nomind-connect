@@ -29,6 +29,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 $root = $PSScriptRoot
 $setup = Join-Path $root 'NOMIND-Connect-Setup.exe'
+$update = Join-Path $root 'NOMIND-Connect-Update.exe'
 $manifestFile = Join-Path $root 'version.json'
 $keyFile = Join-Path $env:USERPROFILE '.config\nomind\update-signing-key.bin'
 
@@ -59,6 +60,9 @@ $up = [IO.File]::ReadAllText($updater)
 if ($up -match "\`$script:UpdateRepo\s*=\s*'OWNER/") {
     Fail ("set `$script:UpdateRepo = '" + $repo + "' in updater.ps1 before releasing")
 }
+# Single source of truth for the signed payloads: the updater owns the format
+# and release.ps1 must sign exactly the same text.
+. $updater
 
 # --- build ---
 # version.txt pishem DO sborki: build-installer.ps1 beret versiyu imenno ottuda.
@@ -83,9 +87,12 @@ if (!$SkipBuild) {
     }
 }
 if (!(Test-Path -LiteralPath $setup)) { Fail ('installer not found: ' + $setup) }
+if (!(Test-Path -LiteralPath $update)) { Fail ('update package not found: ' + $update) }
 
 $sha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
 $url = 'https://github.com/' + $repo + '/releases/download/v' + $Version + '/NOMIND-Connect-Setup.exe'
+$updSha = (Get-FileHash -LiteralPath $update -Algorithm SHA256).Hash.ToLower()
+$updUrl = 'https://github.com/' + $repo + '/releases/download/v' + $Version + '/NOMIND-Connect-Update.exe'
 $published = Get-Date -Format 'yyyy-MM-dd'
 if (!$Notes) { $Notes = 'NOMIND Connect ' + $Version }
 
@@ -108,21 +115,29 @@ $cp.D = [Convert]::FromBase64String([string]$k.d)
 $ec = [System.Security.Cryptography.ECDsa]::Create()
 try {
     $ec.ImportParameters($cp)
-    $payload = $Version + "`n" + $sha + "`n" + $url + "`n" + $published
+    $payload = Get-UpdatePayload ([pscustomobject]@{ version = $Version; sha256 = $sha; url = $url; published = $published })
     $sig = $ec.SignData([Text.Encoding]::UTF8.GetBytes($payload), [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    # Second signature covers only the in-place package, so the installer
+    # payload above stays byte-identical for clients built before 1.0.6.
+    $updPayload = Get-UpdatePackagePayload ([pscustomobject]@{ version = $Version; updSha256 = $updSha; updUrl = $updUrl; published = $published })
+    $updSig = $ec.SignData([Text.Encoding]::UTF8.GetBytes($updPayload), [System.Security.Cryptography.HashAlgorithmName]::SHA256)
 } finally { $ec.Dispose() }
 
 $manifest = [ordered]@{
-    version   = $Version
-    url       = $url
-    sha256    = $sha
-    published = $published
-    notes     = $Notes
-    signature = [Convert]::ToBase64String($sig)
+    version      = $Version
+    url          = $url
+    sha256       = $sha
+    published    = $published
+    notes        = $Notes
+    signature    = [Convert]::ToBase64String($sig)
+    updUrl       = $updUrl
+    updSha256    = $updSha
+    updSignature = [Convert]::ToBase64String($updSig)
 }
 [IO.File]::WriteAllText($manifestFile, ($manifest | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $root 'version.txt'), ($Version + "`r`n"), (New-Object Text.UTF8Encoding($false)))
 Write-Host ('release: ' + $Version + '  sha256=' + $sha)
+Write-Host ('release: update package sha256=' + $updSha)
 
 # --- commit the manifest and version ---
 if (!$SkipCommit) {
@@ -135,7 +150,7 @@ if (!$SkipCommit) {
 # reliable for non-ASCII text (the release page would get mojibake).
 $notesFile = Join-Path $env:TEMP ('nomind-release-notes-' + $Version + '.md')
 [IO.File]::WriteAllText($notesFile, $Notes, (New-Object Text.UTF8Encoding($false)))
-$relArgs = @('release', 'create', ('v' + $Version), $setup, $manifestFile,
+$relArgs = @('release', 'create', ('v' + $Version), $setup, $update, $manifestFile,
              '--title', ('NOMIND Connect ' + $Version), '--notes-file', $notesFile)
 if ($Draft) { $relArgs += '--draft' }
 & $gh @relArgs

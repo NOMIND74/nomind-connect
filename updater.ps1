@@ -18,6 +18,7 @@ $script:UpdatePubKey = '1OzVC4Qr6WO08Pp00fwSgqdODUiRxXgybN5nhPEYsbqNK8ZEe3wHR22s
 
 $script:UpdateMaxManifest = 64KB
 $script:UpdateMaxInstaller = 256MB
+$script:UpdateMaxPackage = 256MB
 
 function Get-AppVersion {
     $root = if ($script:Root) { $script:Root } else { $PSScriptRoot }
@@ -55,7 +56,28 @@ function Test-ManifestFields($m) {
     if (([string]$m.url).Length -gt 512) { return $false }
     if ([string]$m.published -notmatch '^\d{4}-\d{2}-\d{2}$') { return $false }
     if ([string]$m.signature -notmatch '^[A-Za-z0-9+/=]{40,200}$') { return $false }
+
+    # Optional in-place update package. Either all three fields are present and
+    # valid, or none of them: a half-filled block is treated as an attack.
+    $updUrl = [string]$m.updUrl
+    $updSha = [string]$m.updSha256
+    $updSig = [string]$m.updSignature
+    if ($updUrl -or $updSha -or $updSig) {
+        if ($updUrl -notmatch '^https://') { return $false }
+        if (!($updUrl.StartsWith((Get-UpdateUrlPrefix), 'OrdinalIgnoreCase'))) { return $false }
+        if (!($updUrl.EndsWith('/NOMIND-Connect-Update.exe', 'OrdinalIgnoreCase'))) { return $false }
+        if ($updUrl -notmatch '^https://[A-Za-z0-9._~:/?#\[\]@!$&''()*+,;=%-]+$') { return $false }
+        if ($updUrl.Length -gt 512) { return $false }
+        if ($updSha -notmatch '^[0-9a-fA-F]{64}$') { return $false }
+        if ($updSig -notmatch '^[A-Za-z0-9+/=]{40,200}$') { return $false }
+    }
     return $true
+}
+
+# Payload of the second signature: it covers only the in-place package, so the
+# main (installer) payload stays byte-identical for older clients.
+function Get-UpdatePackagePayload($m) {
+    return ([string]$m.version + "`n" + [string]$m.updSha256 + "`n" + [string]$m.updUrl + "`n" + [string]$m.published)
 }
 
 function Test-UpdateSignature($m) {
@@ -80,22 +102,49 @@ function Test-UpdateSignature($m) {
     } catch { return $false }
 }
 
+function Test-UpdatePackageSignature($m) {
+    try {
+        if (![string]$m.updSignature -or ![string]$m.updUrl -or ![string]$m.updSha256) { return $false }
+        $sig = [Convert]::FromBase64String([string]$m.updSignature)
+        $pub = [Convert]::FromBase64String($script:UpdatePubKey)
+        if ($sig.Length -ne 64 -or $pub.Length -ne 64) { return $false }
+
+        $cp = New-Object System.Security.Cryptography.ECParameters
+        $cp.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
+        $pt = New-Object System.Security.Cryptography.ECPoint
+        $pt.X = [byte[]]$pub[0..31]
+        $pt.Y = [byte[]]$pub[32..63]
+        $cp.Q = $pt
+
+        $ec = [System.Security.Cryptography.ECDsa]::Create()
+        try {
+            $ec.ImportParameters($cp)
+            $data = [Text.Encoding]::UTF8.GetBytes((Get-UpdatePackagePayload $m))
+            return $ec.VerifyData($data, $sig, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+        } finally { $ec.Dispose() }
+    } catch { return $false }
+}
+
 function Get-UpdateUrlPrefix {
     return ('https://github.com/' + $script:UpdateRepo + '/releases/download/')
 }
 
 function New-UpdateResult($current) {
     return [pscustomobject]@{
-        Ok        = $false
-        Available = $false
-        Current   = $current
-        Version   = ''
-        Url       = ''
-        Sha256    = ''
-        Published = ''
-        Signature = ''
-        Notes     = ''
-        Error     = ''
+        Ok           = $false
+        Available    = $false
+        Current      = $current
+        Version      = ''
+        Url          = ''
+        Sha256       = ''
+        Published    = ''
+        Signature    = ''
+        Notes        = ''
+        Error        = ''
+        UpdAvailable = $false
+        UpdUrl       = ''
+        UpdSha256    = ''
+        UpdSignature = ''
     }
 }
 
@@ -170,6 +219,16 @@ function Invoke-UpdateCheck {
     if ($notes.Length -gt 1500) { $notes = $notes.Substring(0, 1500) + '...' }
     $res.Notes = $notes
 
+    # In-place package: only trusted when its own signature is valid.
+    if ([string]$m.updUrl) {
+        if (Test-UpdatePackageSignature $m) {
+            $res.UpdUrl = [string]$m.updUrl
+            $res.UpdSha256 = ([string]$m.updSha256).ToLower()
+            $res.UpdSignature = [string]$m.updSignature
+            $res.UpdAvailable = $true
+        }
+    }
+
     if ((Compare-AppVersion $current $res.Version) -ge 0) {
         $res.Available = $false
         return $res
@@ -215,6 +274,58 @@ function Save-UpdateInstaller($u) {
     if ($hash -ne ([string]$u.Sha256).ToLower()) {
         Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
         throw 'installer SHA-256 mismatch - download rejected'
+    }
+    return $dst
+}
+
+# In-place update package (NOMIND-Connect-Update.exe). Same checks as the
+# installer plus a progress callback so the UI can show a percentage.
+function Save-UpdatePackage($u, $Progress) {
+    if (!$u -or !$u.Url -or !$u.Sha256) { throw 'no update package to download' }
+    if ([string]$u.Url -notmatch '^https://') { throw 'refusing non-https update url' }
+    if (!([string]$u.Url).StartsWith((Get-UpdateUrlPrefix), 'OrdinalIgnoreCase')) { throw 'refusing update url outside the release channel' }
+    if (!([string]$u.Url).EndsWith('/NOMIND-Connect-Update.exe', 'OrdinalIgnoreCase')) { throw 'refusing unexpected update asset name' }
+    if ([string]$u.Sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'invalid update package hash' }
+
+    $ver = ([string]$u.Version) -replace '[^0-9.]', ''
+    $dst = Join-Path $env:TEMP ('NOMIND-Connect-Update-' + $ver + '.exe')
+    Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $req = [Net.HttpWebRequest]::Create([string]$u.Url)
+    $req.Timeout = 60000
+    $req.ReadWriteTimeout = 60000
+    $req.UserAgent = 'NOMIND-Connect-Updater'
+    $resp = $req.GetResponse()
+    try {
+        if ($resp.ResponseUri -and $resp.ResponseUri.Scheme -ne 'https') { throw 'update download redirected to a non-https url' }
+        $len = [long]$resp.ContentLength
+        if ($len -gt $script:UpdateMaxPackage) { throw 'update package is too large' }
+        $fs = [IO.File]::Create($dst)
+        try {
+            $stream = $resp.GetResponseStream()
+            $buf = New-Object byte[] 65536
+            $total = 0
+            $lastPct = -1
+            while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                $total += $n
+                if ($total -gt $script:UpdateMaxPackage) { throw 'update package is too large' }
+                $fs.Write($buf, 0, $n)
+                if ($Progress -and $len -gt 0) {
+                    $pct = [int]([Math]::Floor(100.0 * $total / $len))
+                    if ($pct -ne $lastPct) {
+                        $lastPct = $pct
+                        try { & $Progress $pct } catch { }
+                    }
+                }
+            }
+        } finally { $fs.Dispose() }
+    } finally { $resp.Close() }
+
+    $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLower()
+    if ($hash -ne ([string]$u.Sha256).ToLower()) {
+        Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
+        throw 'update package SHA-256 mismatch - download rejected'
     }
     return $dst
 }

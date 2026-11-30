@@ -222,6 +222,23 @@ if (!(Test-Path $setup)) { throw 'Установщик не создан' }
 # 4a. Подпись установщика — это и есть то, что проверяет SmartScreen.
 if ($signCert) { Invoke-SignFile $setup $signCert | Out-Null }
 
+# 4b. Пакет обновления «на месте»: та же чистая начинка, но без страниц
+# мастера и без UAC (RequestExecutionLevel user). Два артефакта из одного
+# stage: Setup.exe — для первой установки, Update.exe — для обновлений.
+$unsi = Join-Path $inst 'update.nsi'
+$utext = [IO.File]::ReadAllText($unsi, [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText($unsi, $utext, (New-Object Text.UTF8Encoding($true)))
+Push-Location $inst
+try {
+    & $Makensis '/V2' ('/DAPPVERSION=' + $version) ('/DAPPVERSION4=' + $version4) 'update.nsi'
+    if ($LASTEXITCODE -ne 0) { throw "makensis (update) вернул код $LASTEXITCODE" }
+} finally {
+    Pop-Location
+}
+$update = Join-Path $root 'NOMIND-Connect-Update.exe'
+if (!(Test-Path $update)) { throw 'Пакет обновления не создан' }
+if ($signCert) { Invoke-SignFile $update $signCert | Out-Null }
+
 # 5. Портативный архив (та же чистая начинка, без runtime-логов и .bak)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = Join-Path $root 'NOMIND-Connect-portable.zip'
@@ -235,4 +252,4 @@ if (Test-Path $zip) { Remove-Item $zip -Force }
 [IO.Compression.ZipFile]::CreateFromDirectory($zipRoot, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
 Remove-Item $zipRoot -Recurse -Force
 
-Get-Item $setup, $zip | Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }, LastWriteTime | Format-Table -AutoSize
+Get-Item $setup, $update, $zip | Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }, LastWriteTime | Format-Table -AutoSize

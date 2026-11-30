@@ -25,6 +25,7 @@
 !/version.txt
 !/version.json
 !/installer/installer.nsi
+!/installer/update.nsi
 !/tools/
 !/tools/**
 
